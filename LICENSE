@@ -19,11 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Third-party code and models used by this project keep their own licenses:
-- Demucs (Meta) — MIT
-- ChordWave (github.com/ichinaski/chordwave): src/ml/fft.ts and src/ml/demucsDsp.ts — MIT
-- ONNX Runtime Web (Microsoft) — MIT
-- htdemucs_6s ONNX model (ChordWave mirror on Hugging Face) — MIT
