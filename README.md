@@ -184,7 +184,38 @@ npm run dev      # desenvolvimento em http://localhost:5199
 npm test         # núcleo puro (análise, stems, simulação)
 npm run build    # typecheck + bundle estático em dist/
 npm run preview  # serve o build (use -- --port 5200 se quiser outra porta)
+npm run desktop  # build web + compila o Audiomancer.exe (app de desktop)
 ```
+
+### Desktop (Windows)
+
+`npm run desktop` gera o **Audiomancer.exe** (~380 KB) na raiz do projeto, junto
+das DLLs do WebView2 (`Microsoft.Web.WebView2.Core.dll`,
+`Microsoft.Web.WebView2.WinForms.dll`, `WebView2Loader.dll`) e do build web em
+`dist/`. Dê dois cliques no exe para jogar — não abre navegador, não precisa de
+Node nem de servidor rodando.
+
+- O host é **WinForms + WebView2** (o motor Chromium do Edge que já vem no
+  Windows 10/11): o jogo é exatamente o mesmo app web de `dist/`, servido por um
+  host virtual `https://audiomancer.local` — canvas, Web Audio, IndexedDB,
+  workers, WASM e **WebGPU (Demucs)** funcionam igual ao Edge, inclusive o
+  arrastar-e-soltar arquivos do Explorer na janela.
+- **F11** alterna tela cheia; `Esc` é o pause do jogo; fechar a janela encerra.
+  Abrir o exe de novo com ele já aberto apenas foca a janela existente.
+- A biblioteca de músicas e o cache do modelo ficam em
+  `%LOCALAPPDATA%\Audiomancer\WebView2` (separados do perfil do navegador; para
+  levar as músicas do navegador para o desktop, importe os arquivos de novo ou
+  use o mesmo perfil via `AUDIOMANCER_WEBVIEW_DATA`).
+- Requisitos: Windows 10/11 com o Runtime do WebView2 (já vem com o Edge; se
+  faltar, o exe avisa e mostra o link). O SDK do WebView2 só é necessário para
+  **compilar** — o `desktop/build.mjs` reaproveita o cache local do Soundpad ou
+  baixa do NuGet uma vez em `desktop/host/.cache`.
+- Para distribuir: copie `Audiomancer.exe`, as 3 DLLs do WebView2 e a pasta
+  `dist/` juntos.
+- Depuração: `AUDIOMANCER_DEVTOOLS=1` libera o devtools e
+  `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9339"` expõe o
+  CDP (mesmo esquema do Soundpad). O ícone é gerado por
+  `node desktop/make-icon.mjs` (`desktop/audiomancer.ico`).
 
 Na tela inicial escolha a aba (Metroidvania / Arena rítmica / Boss / Modo teste)
 e clique em **Jogar faixa demo** (música sintetizada embutida; usa análise por
@@ -214,5 +245,6 @@ src/core/     puro, testável no Node: FFT/análise, stems, timeline, RNG, simul
 src/app/      navegador: decode/playback (mix + stems), input, render, HUD, telas
 src/ml/       separação por IA: worker Demucs (ONNX Runtime Web), DSP/FFT (MIT, ChordWave)
 public/ort/   wasm do ONNX Runtime servido pela própria origem
+desktop/      host nativo Windows (WinForms + WebView2) que embala dist/: Program.cs, build.mjs, make-icon.mjs, audiomancer.ico
 tests/        vitest do núcleo
 ```

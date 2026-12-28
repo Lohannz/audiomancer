@@ -5,3 +5,10 @@ coverage/
 *.log
 .DS_Store
 Thumbs.db
+
+# desktop (gerado por `npm run desktop` / `node desktop/build.mjs`)
+desktop/host/.cache/
+/Audiomancer.exe
+/Microsoft.Web.WebView2.Core.dll
+/Microsoft.Web.WebView2.WinForms.dll
+/WebView2Loader.dll

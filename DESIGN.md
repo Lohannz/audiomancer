@@ -177,3 +177,45 @@ manter** — não é descartável. Plano:
 - **IA de movimento do corpo (`src/core/bossMotion.ts`, `BOSS_MOTION`)**: pura e determinística, roda em `updateBoss` a cada passo (`stepBossMotion(b.motion, dt, { energy, playerX, width })`). Analisa o RMS em dois envelopes — `fast` (τ 0,09 s: ataques/crescendos) e `slow` (τ 0,85 s: tendência) — e o `rise = fast - slow` escolhe o modo como um diretor de cena: `drift` (calmo, `slow < 0,30`: flutua devagar e baixo perto do centro), `glide` (médio: arcos amplos alternando lados/alturas, bojo para cima/baixo, passa perto do jogador e cruza para o lado oposto), `figure8` (energia sustentada `slow >= 0,62` com histerese 0,54: dois laços largos no alto, alterna o sentido e dá um arco de respiro a cada 6,5 s), `sweep` (crescendo `rise >= 0,12`: investida rápida em arco baixo na direção do jogador, recarga 0,85 s) e `dive` (pico `rise >= 0,24`: sobe, **avisa** 0,32 s com coluna-alvo no chão (mira no jogador limitada a `diveReach` 300 px), desce até perto do chão e volta a subir, recarga 1,2 s). Altura base = `baseY + (0,5 - slow) * baseLift`: música forte = mais alto na tela. Limites `yMin 432`..`yMax 580`, margem lateral 68 px. O render (`drawBoss`) desenha o rastro (`trail`), o aviso do mergulho, a sombra que encolhe quando o corpo sobe e um rótulo discreto do modo.
 - O movimento do corpo é só reação à energia — quem dispara ataques é o agendador por batida. Contato fere só perto do corpo (continua valendo inclusive no mergulho).
 - Ajustes em `BOSS_TUNING`, `BOSS_MOTION`, `BOSS_MOVE_KIND` e `beginBossMove` (`src/core/platformSim.ts`, `src/core/bossMotion.ts`). Testes em `tests/platformSim.test.ts` (modo BOSS: movesets guiados pelo canal, batida do próprio canal, música densa sem metralhadora, canal calado, desvio por tipo, transição de fase, espada, energia) e `tests/bossMotion.test.ts` (deriva, arcos, figura-8, investida, mergulho, alvo limitado ao alcance, determinismo, limites/NaN).
+
+## Desktop (Windows) - o mesmo jogo, sem navegador
+
+- **Reaproveita 100% do build web** (`dist/`): o jogo em si não é reescrito. O
+  render (Canvas 2D/Skia), o Web Audio, o IndexedDB da biblioteca e o worker do
+  Demucs (ONNX Runtime Web/WebGPU) rodam dentro do **WebView2**, o motor
+  Chromium do Edge que já existe no Windows 10/11. Só o host é nativo.
+- **Host (`desktop/host/Program.cs`, WinForms + WebView2, ~380 KB)**: janela
+  própria 16:9 (1280×720 quando cabe, senão reduz mantendo a proporção), fundo
+  `#03040a` (sem flash branco), ícone da marca (`desktop/make-icon.mjs` ->
+  `desktop/audiomancer.ico`), instância única (mutex
+  `Local\AudiomancerDesktopHost` + evento `Local\AudiomancerDesktopShow` reexibe
+  a janela existente). `SetVirtualHostNameToFolderMapping("audiomancer.local",
+  dist)` serve a pasta como `https://audiomancer.local` — origem segura
+  (IndexedDB, workers, WASM, WebGPU, Cache Storage do modelo), **sem servidor
+  HTTP e sem Node em runtime**. `NewWindowRequested` abre links no navegador do
+  sistema; `PermissionRequested` nega pedidos (o app não usa câmera/mic).
+  Dados em `%LOCALAPPDATA%\Audiomancer\WebView2` (sobrescrevível por
+  `AUDIOMANCER_WEBVIEW_DATA`).
+- **F11 em tela cheia sem tocar no app web**: o host injeta
+  `AddScriptToExecuteOnDocumentCreatedAsync` que escuta `F11` e manda
+  `{ type: 'fullscreen' }` por `window.chrome.webview.postMessage`; o host
+  alterna `FormBorderStyle.None` + `Screen.Bounds` e restaura a janela anterior.
+  `AreBrowserAcceleratorKeysEnabled=false`, `AreDevToolsEnabled` só com
+  `AUDIOMANCER_DEVTOOLS=1`, `AllowExternalDrop=true` (arrastar músicas do
+  Explorer). Flags anti-throttling e `--autoplay-policy=no-user-gesture-required`
+  iguais às do Soundpad; `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` continua livre
+  (ex.: `--remote-debugging-port=9339` para CDP).
+- **Build (`desktop/build.mjs`)**: usa o `csc.exe` do .NET Framework 4.x
+  (`/codepage:65001`, manifest com DPI PerMonitorV2) e o SDK do WebView2
+  (`1.0.4443.33`) copiado do cache local do Soundpad ou baixado do NuGet para
+  `desktop/host/.cache`. Saídas geradas (ignoradas no git):
+  `Audiomancer.exe`, `Microsoft.Web.WebView2.*.dll`, `WebView2Loader.dll`.
+  Scripts: `npm run desktop` (build web + host) e `npm run desktop:exe` (só o
+  host). Distribuição = `Audiomancer.exe` + 3 DLLs + `dist/`.
+- **Por que não C++/Electron**: o gargalo não é JS (render é Skia em C++; Demucs
+  roda em ONNX nativo via WebGPU/WASM). Electron carregaria ~200 MB de Chromium;
+  o host WebView2 tem 380 KB e usa o runtime do sistema. Um port C++ (SDL/Raylib)
+  só compensaria para console/Steam sem WebView2 ou cargas muito maiores.
+  Verificado no exe real via CDP: `https://audiomancer.local` seguro, WebGPU
+  com adapter, demo rodando com canvas desenhado, F11 1280×720 ↔ 1920×1080 e
+  restauração sem erros de console.
