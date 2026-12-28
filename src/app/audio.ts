@@ -136,6 +136,8 @@ export type SfxName =
   | 'gate'
   | 'enemyShoot'
   | 'swing'
+  | 'blast'
+  | 'stomp'
   | 'slam'
   | 'rush'
   | 'takeoff'
@@ -489,6 +491,15 @@ export class AudioEngine {
       case 'swing':
         this.noise(0.1, 0.06, 3200);
         this.tone(900, 0.08, 'triangle', 0.03, 320);
+        break;
+      case 'blast':
+        this.tone(120, 0.34, 'sawtooth', 0.12, 38);
+        this.tone(520, 0.2, 'triangle', 0.06, 70);
+        this.noise(0.32, 0.11, 760);
+        break;
+      case 'stomp':
+        this.tone(260, 0.14, 'triangle', 0.08, 620);
+        this.noise(0.08, 0.04, 1200);
         break;
       case 'slam':
         this.tone(74, 0.3, 'sine', 0.17, 36);

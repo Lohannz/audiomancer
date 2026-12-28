@@ -10,26 +10,52 @@ Design e decisões: [DESIGN.md](DESIGN.md).
 
 - **Metroidvania** (padrão): a música inteira toca em loop gapless (0 → duração)
   e cada seção da faixa vira uma **sala** do mundo. A **investida (dash, `Shift`)**
-  já vem com o jogador desde o início; colete os sigilos (**Salto Vocal** na sala 2
-  e **Planar** na sala 3) para abrir os portais e atravessar todas as salas.
-  Ataque com **espada** (arco na direção do mouse; corta projéteis inimigos).
+  já vem com o jogador desde o início: avanço rápido de **distância fixa** (190 px)
+  na direção das direcionais apertadas (8 direções; sem direcional, para onde está
+  olhando). A carga **volta sempre que o jogador toca o chão** (e ao quicar no
+  chefe, ou ao renascer de um vão) — no ar é uma investida por salto; colete os sigilos
+  (**Salto Vocal** na sala 2 e **Planar** na sala 3) para abrir os portais e
+  atravessar todas as salas. Ataque básico com **espada** no `X` (na direção em
+  que olha) ou no botão esquerdo do mouse (arco na direção do cursor; corta
+  projéteis inimigos). A barra de **explosão** enche com o tempo: cheia, `C`
+  dispara uma rajada em leque de projéteis na direção em que olha; eles
+  atravessam a sala ferindo inimigos/chefe e limpando projéteis/orbes pelo
+  caminho, e só estouram ao bater nas laterais.
 - **Arena rítmica**: arena top-down com a música inteira; tiro livre no mouse.
 - **Boss rítmico — "A Música"** (estilo Cuphead): um único chefe numa arena de
   uma tela (duas plataformas laterais). **As fases são as seções da faixa** (com
-  transição invulnerável e limpeza de tiros ao mudar de seção) e cada um dos 6
-  instrumentos orbita o corpo do chefe. **Os ataques são guiados pelo sinal de
-  cada canal, sem padrões inventados nem cooldowns**: *cada batida (onset) de um
-  canal ativo* dispara o ataque daquele instrumento, e a força (quantidade de
-  projéteis, tamanho, velocidade e dano) vem direto da música — intensidade do
-  canal (alto/baixo) + força do acento. Música calma = 1 tiro pequeno e lento;
-  música forte = vários, maiores e mais rápidos. Formas por instrumento: Drummer
-  = ondas rasteiras nos dois sentidos; Basser = orbes de grave mirados (1–3);
-  Guiter = crescente na altura do jogador (+ 2º corte no acento forte); Synth =
-  notas miradas (1–4); Vocal = vibrato em leque (2–5); Piano = teclas caindo do
-  céu (1–5). O corpo do chefe **respira com a energia (RMS)** da faixa: em trecho
-  alto fica maior, mais alto na tela e mais agitado; em trecho baixo, menor, mais
-  baixo e lento; os orbes crescem/apagam com a intensidade do canal. O jogador tem
-  dash, salto duplo, planar e espada (corte o chefe e os projéteis); a vida do
+  transição invulnerável e limpeza de avisos/golpes ao mudar de seção) e cada um
+  dos 6 instrumentos orbita o corpo do chefe. **Cada instrumento tem o seu próprio
+  golpe — nada de rajadas de projéteis**: o chefe lê as **batidas reais de cada
+  canal** (onsets do instrumento na música) e agenda o golpe **em cima de uma
+  batida do próprio canal**. O telegrafo aparece na arena durante o aviso
+  (0,34–0,95 s antes) e o golpe dispara no instante em que o instrumento toca
+  aquela batida. Canal calado não tem batida e não ataca; depois de atacar, o
+  instrumento pula 1 ou 2 batidas suas (golpe forte pula 1; fraco pula 2). A
+  força = intensidade do canal na batida (0,65) + acento da batida (0,35), que
+  escala área, velocidade, quantidade e dano. O chefe faz **um golpe por vez**
+  (aviso → batida → efeito → recuperação curta) e a fila entre os instrumentos
+  mistura tempo de espera, volume do canal e força da batida, então música densa
+  vira ritmo de chefe, não enxurrada. Movesets:
+  **Drummer** = anel de choque rasteiro no chão (pule ou saia da área);
+  **Basser** = coluna de grave no seu X (saia para o lado);
+  **Guiter** = faixa de corte horizontal na sua altura (suba/desça da faixa);
+  **Synth** = acorde em arpejo de 2–4 pilares de equalizador em 7 faixas, sempre
+  sobrando faixa segura; **Piano** = 3–6 teclas caindo em cascata (passe pelos
+  vãos); **Vocal** = 1–3 orbes de vibrato lentos que te perseguem (corte com a
+  espada ou corra). Todo golpe tem **telegrafo visual próprio** antes da batida;
+  os orbes dos instrumentos pulsam a cada batida do próprio canal e o que está
+  devendo o golpe ganha um halo durante o aviso.
+  O corpo do chefe **se move por uma IA guiada pelo RMS** (envelopes rápido e
+  lento da energia): calmo = **deriva** devagar e baixo no centro; médio =
+  **arcos** amplos alternando lados com bojo para cima/baixo; energia sustentada
+  = **figura-8** no alto; crescendo = **investida** rasante na direção do
+  jogador; pico forte = **mergulho** com aviso de coluna no chão antes de cair
+  (dá tempo de sair). O corpo também respira com a energia (tamanho/agitação) e
+  ferir por contato segue valendo; os orbes crescem/apagam com a intensidade do
+  canal. O jogador tem dash direcional, salto duplo, planar, espada (`X` ou
+  mouse) e explosão carregada (`C`); **quicar no corpo do chefe** (cair por cima)
+  dá um impulso para cima e **reseta a investida e o salto duplo**. A vida do
   chefe escala com a duração da música (`BOSS_TUNING` em `src/core/platformSim.ts`).
   Zerar a vida do chefe = vitória; vida do jogador zerada = derrota. A faixa
   inteira toca em loop.
@@ -141,6 +167,14 @@ entrada salva. O `×` remove a música da biblioteca. Se você pular a separaç�
 a música é salva sem stems (badge "análise por bandas") e pode ser reenviada
 depois para ganhar os stems. O áudio continua sem sair do computador.
 
+Dá para **carregar várias músicas de uma vez**: escolha vários arquivos no
+seletor (ou arraste todos juntos para a área de drop). Elas são decodificadas em
+lote, com progresso ("Importando 2 de 5…"), e todas entram na biblioteca para
+você escolher qual jogar em seguida (arquivos já salvos são pulados, sem apagar
+os stems existentes). A separação por IA (Demucs) roda ao carregar um arquivo
+individual; no lote a música entra com análise por bandas e pode ganhar stems
+depois reenviando o arquivo.
+
 ## Rodar
 
 ```powershell
@@ -152,9 +186,10 @@ npm run build    # typecheck + bundle estático em dist/
 npm run preview  # serve o build (use -- --port 5200 se quiser outra porta)
 ```
 
-Na tela inicial escolha a aba (Metroidvania / Arena rítmica / Modo teste) e
-clique em **Jogar faixa demo** (música sintetizada embutida; usa análise por
-bandas) ou arraste um `.mp3/.wav/.ogg` (usa Demucs quando há WebGPU).
+Na tela inicial escolha a aba (Metroidvania / Arena rítmica / Boss / Modo teste)
+e clique em **Jogar faixa demo** (música sintetizada embutida; usa análise por
+bandas) ou arraste um ou vários `.mp3/.wav/.ogg` (um arquivo usa Demucs quando
+há WebGPU; vários entram na biblioteca em lote).
 
 ## Controles
 
@@ -162,9 +197,12 @@ bandas) ou arraste um `.mp3/.wav/.ogg` (usa Demucs quando há WebGPU).
 | --- | --- |
 | Mover | `A/D` ou setas (plataforma) · `WASD` (arena) |
 | Pular / planar | `W` / `Espaço` (segure no ar para planar) |
-| Investida (dash) | `Shift` |
+| Investida (dash) | `Shift` (ou `V`/botão direito) + direcional (8 direções; 190 px; volta ao tocar o chão) |
+| Ataque básico (espada) | `X` (na direção em que olha; Metroidvania/Modo teste/Boss) |
+| Explosão carregada | `C` com a barra cheia (rajada de projéteis na direção em que olha; atravessa a sala e estoura nas laterais) |
+| Quicar no chefe | cair por cima do corpo (reseta investida e salto duplo) |
 | Mirar | mouse |
-| Golpear com a espada (Metroidvania/Modo teste) | botão esquerdo |
+| Golpear com a espada (Metroidvania/Modo teste/Boss) | botão esquerdo (na direção do cursor) |
 | Atirar (Arena) | botão esquerdo (segure) |
 | Escolher classe no Modo teste | clique no painel ou teclas `1`–`6` (`0` = nenhuma) |
 | Pausar | `Esc` |

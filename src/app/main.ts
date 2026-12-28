@@ -295,7 +295,7 @@ const MODE_COPY: Record<Mode, { eyebrow: string; tagline: string; controls: stri
     tagline:
       'Sua música é o mundo e toca <b>inteira</b>, do início ao fim, sem parar. Cada seção vira uma <b>sala</b>, e cada monstro executa seu <b>moveset</b> no ritmo do <b>canal do instrumento dele</b> — leia a música para prever os golpes. Colete os sigilos para abrir os portais.',
     controls:
-      'A/D ou setas mover · W/Espaço pular (segure para planar) · Shift investida · mouse mirar e clicar para golpear com a espada · Esc pausar',
+      'A/D ou setas mover · W/Espaço pular (segure para planar) · Shift investida (direção das setas; volta ao tocar o chão) · X espada · C rajada explosiva (barra cheia; projéteis até as laterais) · mouse mirar + clique espada · Esc pausar',
     demo: '▶ Jogar faixa demo',
   },
   arena: {
@@ -310,7 +310,7 @@ const MODE_COPY: Record<Mode, { eyebrow: string; tagline: string; controls: stri
     tagline:
       'Um <b>único chefe</b>: <b>A Música</b>. As <b>fases são as seções da faixa</b> e cada um dos 6 instrumentos orbita o corpo do chefe e ataca nas <b>batidas do próprio canal</b> (Drummer ondas rasteiras, Basser orbes, Guiter crescentes, Synth notas, Vocal vibrato, Piano colunas caindo). Desvie, pule, dê dash e corte com a <b>espada</b> até zerar a vida do chefe. A faixa inteira toca em loop.',
     controls:
-      'A/D ou setas mover · W/Espaço pular (2º pulo no ar; segure para planar) · Shift investida · mouse mirar e clicar para golpear com a espada · Esc pausar',
+      'A/D ou setas mover · W/Espaço pular (2º pulo no ar; segure para planar) · Shift investida (direção das setas; volta ao tocar o chão) · X espada · C rajada explosiva (barra cheia; projéteis até as laterais) · quicar no chefe reseta investida e pulo duplo · mouse mirar + clique espada · Esc pausar',
     demo: '▶ Enfrentar o chefe (faixa demo)',
   },
   sandbox: {
@@ -318,7 +318,7 @@ const MODE_COPY: Record<Mode, { eyebrow: string; tagline: string; controls: stri
     tagline:
       'Veja cada classe <b>isoladamente</b>, com todos os sigilos, <b>sem tomar dano</b> e com o <b>áudio isolado</b>: ao escolher uma classe, a música passa a tocar só o canal dela e as outras somem. A classe executa o moveset em ciclo — no ritmo do canal ou, se o canal calar, num metrônomo de 0,5 s. A <b>classe assinatura</b> da música aparece com ★.',
     controls:
-      'No jogo: clique numa classe (ou tecle 1–6, 0 = nenhuma/mix completo) · A/D mover · W/Espaço pular (segure para planar) · Shift investida · mouse mirar e clicar para golpear com a espada · Esc pausar',
+      'No jogo: clique numa classe (ou tecle 1–6, 0 = nenhuma/mix completo) · A/D mover · W/Espaço pular (segure para planar) · Shift investida (direção das setas; volta ao tocar o chão) · X espada · C rajada explosiva (barra cheia; projéteis até as laterais) · mouse mirar + clique espada · Esc pausar',
     demo: '▶ Abrir laboratório com a faixa demo',
   },
 };
@@ -341,9 +341,9 @@ function showMenu(errorText?: string): void {
       ${errorText ? `<div class="menu-error">${errorText}</div>` : ''}
       <div class="drop" id="drop">
         <div class="drop-icon">♫</div>
-        <div class="drop-text"><b>Arraste um MP3, WAV ou OGG aqui</b><span>ou</span></div>
-        <label class="btn ghost">Escolher arquivo<input type="file" id="file-input" accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.opus" hidden /></label>
-        <div class="drop-note">análise 100% local — seu arquivo não sai do navegador</div>
+        <div class="drop-text"><b>Arraste um ou vários MP3, WAV ou OGG aqui</b><span>ou</span></div>
+        <label class="btn ghost">Escolher arquivos<input type="file" id="file-input" accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.opus" multiple hidden /></label>
+        <div class="drop-note">análise 100% local — seu arquivo não sai do navegador · várias músicas de uma vez entram na biblioteca</div>
       </div>
       ${
         mode !== 'arena'
@@ -371,8 +371,8 @@ function showMenu(errorText?: string): void {
   demoBtn.addEventListener('click', () => void loadDemo());
   const fileInput = overlay.querySelector('#file-input') as HTMLInputElement;
   fileInput.addEventListener('change', () => {
-    const f = fileInput.files?.[0];
-    if (f) void loadFile(f);
+    const files = Array.from(fileInput.files ?? []);
+    if (files.length > 0) void openFiles(files);
   });
   const drop = overlay.querySelector('#drop') as HTMLElement;
   drop.addEventListener('click', (e) => {
@@ -627,14 +627,98 @@ async function loadDemo(): Promise<void> {
   await startTrack(samples, 'Faixa demo — 120 BPM', 0x5eed, {});
 }
 
+const MAX_AUDIO_BYTES = 80 * 1024 * 1024;
+const AUDIO_EXT_RE = /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i;
+
+function looksLikeAudio(file: File): boolean {
+  return /^audio\//.test(file.type) || AUDIO_EXT_RE.test(file.name);
+}
+
+/**
+ * Entrada de arquivos (seletor ou arrastar-e-soltar): 1 arquivo joga na hora;
+ * vários são importados em lote para a biblioteca (decodifica e salva todos,
+ * depois volta ao menu para escolher qual tocar).
+ */
+async function openFiles(fileList: File[]): Promise<void> {
+  if (phase === 'loading' || fileList.length === 0) return;
+  if (fileList.length === 1) {
+    await loadFile(fileList[0]!);
+    return;
+  }
+  const valid = fileList.filter((f) => looksLikeAudio(f) && f.size <= MAX_AUDIO_BYTES);
+  const rejected = fileList.length - valid.length;
+  if (valid.length === 0) {
+    showMenu('Nenhum desses arquivos parece áudio (ou passa de 80 MB). Use MP3, WAV, OGG, M4A, FLAC ou OPUS.');
+    return;
+  }
+  if (valid.length === 1) {
+    await loadFile(valid[0]!);
+    return;
+  }
+  await importFiles(valid, rejected);
+}
+
+/** Lote: decodifica e grava cada música na biblioteca, com progresso e resumo. */
+async function importFiles(files: File[], rejected: number): Promise<void> {
+  if (!librarySupported()) {
+    // sem IndexedDB não há onde guardar o lote: carrega o primeiro normalmente
+    await loadFile(files[0]!);
+    return;
+  }
+  const total = files.length;
+  let saved = 0;
+  let skipped = 0;
+  const failed: string[] = [];
+  for (let i = 0; i < total; i++) {
+    const file = files[i]!;
+    showLoading(`Importando ${i + 1} de ${total}: "${escapeHtml(file.name)}"…`);
+    await sleep(20);
+    try {
+      const id = trackId(file.name, file.size);
+      const existing = await getLibraryMeta(id);
+      if (existing) {
+        skipped++;
+        continue;
+      }
+      const decoded = await decodeAudioFile(file);
+      if (decoded.samples.length < ANALYSIS_SAMPLE_RATE * 3) {
+        failed.push(`${file.name} (menos de 3 s)`);
+        continue;
+      }
+      await saveTrackToLibrary({
+        id,
+        name: file.name,
+        duration: decoded.samples.length / ANALYSIS_SAMPLE_RATE,
+        seed: hashName(file.name + file.size),
+        samples: decoded.samples,
+        stems: null,
+      });
+      saved++;
+    } catch (err) {
+      console.warn('Importação falhou:', file.name, err);
+      failed.push(file.name);
+    }
+  }
+  const parts: string[] = [];
+  if (saved > 0) parts.push(`${saved} ${saved === 1 ? 'música adicionada' : 'músicas adicionadas'} à biblioteca`);
+  if (skipped > 0) parts.push(`${skipped} já ${skipped === 1 ? 'estava' : 'estavam'} na biblioteca`);
+  if (rejected > 0) parts.push(`${rejected} ${rejected === 1 ? 'ignorado' : 'ignorados'} (não parece áudio ou passa de 80 MB)`);
+  if (failed.length > 0) parts.push(`falhou: ${failed.join(', ')}`);
+  libraryNote =
+    parts.join(' · ') +
+    (saved > 0
+      ? '. Clique em uma música para jogar (a separação por IA roda ao carregar um arquivo individual).'
+      : '.');
+  showMenu();
+}
+
 async function loadFile(file: File): Promise<void> {
   if (phase === 'loading') return;
-  const looksAudio = /^audio\//.test(file.type) || /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(file.name);
-  if (!looksAudio) {
+  if (!looksLikeAudio(file)) {
     showMenu('Esse arquivo não parece áudio. Use MP3, WAV, OGG, M4A, FLAC ou OPUS.');
     return;
   }
-  if (file.size > 80 * 1024 * 1024) {
+  if (file.size > MAX_AUDIO_BYTES) {
     showMenu('Arquivo muito grande (mais de 80 MB).');
     return;
   }
@@ -957,8 +1041,8 @@ window.addEventListener('drop', (e) => {
   e.preventDefault();
   if (phase !== 'menu') return;
   overlay.querySelector('#drop')?.classList.remove('dragging');
-  const f = e.dataTransfer?.files?.[0];
-  if (f) void loadFile(f);
+  const files = Array.from(e.dataTransfer?.files ?? []);
+  if (files.length > 0) void openFiles(files);
 });
 
 // ---------- HUD ----------
@@ -1017,6 +1101,8 @@ function handlePlatformSfx(events: PlatformEvent[]): void {
     else if (ev.type === 'hurt') audio.playSfx('hurt');
     else if (ev.type === 'dash') audio.playSfx('dash');
     else if (ev.type === 'jump') audio.playSfx('jump');
+    else if (ev.type === 'stomp') audio.playSfx('stomp');
+    else if (ev.type === 'blast') audio.playSfx('blast');
     else if (ev.type === 'sword') audio.playSfx('swing');
     else if (ev.type === 'relic') audio.playSfx('relic');
     else if (ev.type === 'gate') audio.playSfx('gate');
@@ -1024,6 +1110,7 @@ function handlePlatformSfx(events: PlatformEvent[]): void {
     else if (ev.type === 'takeoff') audio.playSfx('takeoff');
     else if (ev.type === 'rush') audio.playSfx('rush');
     else if (ev.type === 'slam') audio.playSfx('slam');
+    else if (ev.type === 'bossStrike') audio.playSfx(ev.kind === 'column' || ev.kind === 'chord' ? 'slam' : 'enemyShoot');
     else if (ev.type === 'bossHit') audio.playSfx('hit');
     else if (ev.type === 'bossDown') audio.playSfx('kill');
     else if (ev.type === 'win') audio.playSfx('win');
@@ -1106,7 +1193,29 @@ requestAnimationFrame(frame);
 
 // Hook de inspeção/depuração apenas em desenvolvimento (não vai para o build)
 if (import.meta.env.DEV) {
+  const keyLog: Array<Record<string, unknown>> = [];
+  const logKey = (type: string) => (e: KeyboardEvent) => {
+    keyLog.push({
+      type,
+      code: e.code,
+      key: e.key,
+      keyCode: e.keyCode,
+      which: e.which,
+      repeat: e.repeat,
+      t: Math.round(performance.now()),
+    });
+    if (keyLog.length > 80) keyLog.shift();
+  };
+  window.addEventListener('keydown', logKey('down'), true);
+  window.addEventListener('keyup', logKey('up'), true);
   (window as unknown as Record<string, unknown>).__audiomancer = {
+    /** Últimos eventos de teclado (diagnóstico em dev). */
+    get keys() {
+      return keyLog;
+    },
+    get input() {
+      return input;
+    },
     get game() {
       return game;
     },
@@ -1141,3 +1250,4 @@ if (import.meta.env.DEV) {
     },
   };
 }
+

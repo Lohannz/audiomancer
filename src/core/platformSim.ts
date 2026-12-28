@@ -13,6 +13,7 @@ import {
 } from './platformWorld';
 import { chooseMoveAI, pickBeatForMove, type BrainView } from './enemyBrains';
 import { MOVESET, MOVE_LEAD, type EnemyMove, type PathTuning } from './movesetConfig';
+import { createBossMotion, primeBossMotion, stepBossMotion, type BossMotion } from './bossMotion';
 import { createRng, pickWeighted, randRange } from './rng';
 import { CHANNEL_IDS, type ChannelId, type Frame, type InputState, type SectionLabel, type Timeline } from './types';
 
@@ -28,10 +29,39 @@ export const P_MAX_FALL = 900;
 export const P_COYOTE = 0.1;
 export const P_JUMP_BUFFER = 0.12;
 
-export const P_DASH_SPEED = 820;
-export const P_DASH_TIME = 0.16;
-export const P_DASH_CD = 0.9;
+/**
+ * Investida (dash): avanço rápido de DISTÂNCIA FIXA na direção das direcionais
+ * (ou do facing). Não tem recarga por tempo: a carga volta sempre que o jogador
+ * toca o chão (ou eventos que resetam, como quicar no chefe).
+ */
+export const P_DASH_DIST = 190;
+export const P_DASH_TIME = 0.12;
+export const P_DASH_SPEED = P_DASH_DIST / P_DASH_TIME;
 export const P_DASH_INVULN = 0.24;
+
+/** Quicar no chefe (caindo por cima do corpo): impulso do quique, e a investida e o salto duplo resetam. */
+export const P_STOMP_V = 760;
+
+/**
+ * Explosão carregada (C): a barra enche com o tempo; cheia, C dispara um LEQUE de
+ * projéteis na direção em que o jogador olha. Os projéteis atravessam a sala
+ * ferindo inimigos/chefe e limpando projéteis/orbes pelo caminho, e só estouram
+ * ao bater na lateral (parede, sólido ou limite da sala).
+ */
+export const P_CHARGE_TIME = 2.5;
+/** Dano de CADA projétil da rajada (cada alvo é ferido uma vez por projétil). */
+export const P_BLAST_DAMAGE = 24;
+/** Quantidade de projéteis do leque. */
+export const P_BLAST_COUNT = 9;
+/** Velocidade dos projéteis (px/s). */
+export const P_BLAST_SPEED = 1500;
+/** Raio de colisão/visual de cada projétil (px). */
+export const P_BLAST_RADIUS = 12;
+/** Raio visual do estouro ao bater na lateral (px). */
+export const P_BLAST_BURST_RADIUS = 58;
+/** Faixa vertical da parede lateral coberta pelo leque (px no mundo). */
+export const P_BLAST_FAN_TOP = 84;
+export const P_BLAST_FAN_BOTTOM = GROUND_Y - 64;
 
 export const P_GLIDE_FALL = 95;
 export const P_GLIDE_ACCEL = 700;
@@ -73,10 +103,16 @@ export const ENEMY_BOX: Record<ChannelId, { w: number; h: number; fly: boolean }
 export interface PlatformInput {
   left: boolean;
   right: boolean;
+  up: boolean;
   down: boolean;
   jumpPressed: boolean;
   jumpHeld: boolean;
   dashPressed: boolean;
+  /** Ataque básico (X): golpe de espada na direção em que o jogador está olhando (facing). */
+  attack: boolean;
+  /** Explosão carregada (C): com a barra cheia, solta a explosão na direção em que olha. */
+  blastPressed: boolean;
+  /** Mouse: clique = golpe de espada mirado no cursor. */
   shoot: boolean;
   aimX: number;
   aimY: number;
@@ -85,10 +121,13 @@ export interface PlatformInput {
 export const EMPTY_PLATFORM_INPUT: PlatformInput = {
   left: false,
   right: false,
+  up: false,
   down: false,
   jumpPressed: false,
   jumpHeld: false,
   dashPressed: false,
+  attack: false,
+  blastPressed: false,
   shoot: false,
   aimX: 0,
   aimY: 0,
@@ -114,8 +153,15 @@ export interface PPlayer {
   hitFlash: number;
   fireCd: number;
   dashT: number;
-  dashCd: number;
-  dashDir: number;
+  /** Investida disponível? Gasta ao usar; volta ao tocar o chão (ou quicar no chefe). */
+  dashReady: boolean;
+  /** Direção da investida (vetor unitário: 8 direções a partir das setas/direcionais). */
+  dashDirX: number;
+  dashDirY: number;
+  /** Carga da explosão (0..1): enche com o tempo, C gasta quando está cheia. */
+  charge: number;
+  /** Ângulo do golpe de espada em andamento (para o render). */
+  swingAng: number;
   gliding: boolean;
   /** Último ponto firme no chão (respawn ao cair em vão). */
   safeX: number;
@@ -222,6 +268,28 @@ export interface PBullet {
   kind: BulletKind;
 }
 
+/** Projétil da explosão carregada (C): viaja em linha reta até estourar na lateral da sala. */
+export interface PBlastShot {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  damage: number;
+  /** Sentido horizontal do disparo: +1 direita, -1 esquerda. */
+  dirX: number;
+  /** X da parede lateral que ele vai atingir (0 ou room.width). */
+  wallX: number;
+  /** Inimigos já atingidos por este projétil (atravessa, mas fere cada um uma vez). */
+  hitIds: number[];
+  hitBoss: boolean;
+  /** Atingiu algo no caminho? (destaca o estouro na lateral) */
+  hitAny: boolean;
+  age: number;
+  /** Fase da animação (visual). */
+  seed: number;
+}
+
 /** Onda de choque radial do Drummer (pouso do slam): fere quem está no chão. */
 export interface PShock {
   x: number;
@@ -237,11 +305,67 @@ export interface PShock {
   cls: ChannelId;
 }
 
+/**
+ * Golpes do chefe (modo boss). Cada instrumento tem UM golpe próprio e NENHUM deles
+ * é rajada de projéteis: são áreas/faixas/teclas/orbes telegrafados no ritmo do canal.
+ *   shock  (Drummer) — anel de choque rasteiro no chão (pule ou saia da área)
+ *   column (Basser)  — coluna de grave no seu lugar (saia para o lado)
+ *   lane   (Guiter)  — corte horizontal na sua altura (suba/desça da faixa)
+ *   chord  (Synth)   — acorde de colunas em sequência (arpejo) em 7 faixas (vá para uma faixa segura)
+ *   key    (Piano)   — teclas caindo em cascata (desvie pelos vãos)
+ *   orb    (Vocal)   — orbes de vibrato que te perseguem (corte com a espada ou corra)
+ */
+export type BossHazardKind = 'shock' | 'column' | 'lane' | 'chord' | 'key' | 'orb';
+
+export interface PBossHazard {
+  kind: BossHazardKind;
+  cls: ChannelId;
+  x: number;
+  y: number;
+  /** Meia-largura (coluna/tecla/anel) ou meia-largura da faixa. */
+  hw: number;
+  /** Meia-altura da faixa (lane) ou meia-altura visual (tecla); raio (orb). */
+  hh: number;
+  vx: number;
+  vy: number;
+  /** Velocidade: anel de choque, queda da tecla ou perseguição do orbe. */
+  speed: number;
+  /** Tempo restante até o golpe disparar (aviso/telegrafo). */
+  delay: number;
+  delay0: number;
+  /** Tempo de vida depois de disparado (visual/colisão contínua). */
+  life: number;
+  life0: number;
+  damage: number;
+  /** Força do golpe 0..1 (intensidade do canal + acento da batida). */
+  power: number;
+  hit: boolean;
+  /** Já disparou (delay <= 0). */
+  live: boolean;
+  /** Tecla: já chegou ao chão (aí `life` conta o clarão do impacto). */
+  done: boolean;
+}
+
+/** Golpe em andamento do chefe (um por vez): carrega até a batida do canal e depois recupera. */
+export interface PBossAct {
+  cls: ChannelId;
+  kind: BossHazardKind;
+  power: number;
+  /** Segundos até a batida que dispara o golpe (aviso). */
+  windup: number;
+  windup0: number;
+  /** Segundos restantes de ocupação (aviso + golpe + recuperação). */
+  busy: number;
+  /** A batida já tocou? */
+  struck: boolean;
+}
+
 export type PlatformEvent =
   | { type: 'shoot'; x: number; y: number; angle: number }
   | { type: 'sword'; x: number; y: number; angle: number; hit: boolean }
   | { type: 'bossHit'; x: number; y: number; damage: number }
   | { type: 'bossDown'; x: number; y: number }
+  | { type: 'bossStrike'; x: number; y: number; cls: ChannelId; kind: BossHazardKind }
   | { type: 'hit'; x: number; y: number; cls: ChannelId }
   | { type: 'kill'; x: number; y: number; cls: ChannelId; gain: number }
   | { type: 'spawn'; x: number; y: number; cls: ChannelId }
@@ -251,7 +375,10 @@ export type PlatformEvent =
   | { type: 'rush'; x: number; y: number; cls: ChannelId }
   | { type: 'slash'; x: number; y: number; dir: number; finisher: boolean; cls: ChannelId }
   | { type: 'hurt'; x: number; y: number; amount: number }
-  | { type: 'dash'; x: number; y: number }
+  | { type: 'dash'; x: number; y: number; dx: number; dy: number }
+  | { type: 'stomp'; x: number; y: number }
+  | { type: 'blast'; x: number; y: number; angle: number; radius: number; hit: boolean }
+  | { type: 'blastBurst'; x: number; y: number; angle: number; radius: number; hit: boolean }
   | { type: 'jump'; x: number; y: number; double?: boolean }
   | { type: 'land'; x: number; y: number; vy: number }
   | { type: 'relic'; x: number; y: number; ability: AbilityId }
@@ -293,6 +420,14 @@ export interface PBoss {
   phaseKey: string;
   /** Índice da fase/seção atual. */
   phaseIndex: number;
+  /** Instante (tempo da música, s) em que cada instrumento atacou pela última vez (-99 = nunca). */
+  lastAttack: Record<ChannelId, number>;
+  /** Próxima batida (tempo da música, s) em que cada instrumento pode voltar a atacar (pula 1–2 batidas próprias). */
+  nextBeatAt: Record<ChannelId, number>;
+  /** Golpe atual (aviso até a batida + recuperação), ou null se o chefe está livre. */
+  act: PBossAct | null;
+  /** IA de movimento do corpo (analisa os envelopes do RMS: deriva, arcos, figura-8, investida, mergulho). */
+  motion: BossMotion;
 }
 
 export interface PlatformState {
@@ -301,6 +436,8 @@ export interface PlatformState {
   roomIndex: number;
   /** Presente só no modo boss: o chefe que é a música. */
   boss?: PBoss;
+  /** Avisos e golpes vivos do chefe (só no modo boss). */
+  bossHazards: PBossHazard[];
   /** Tempo de jogo (segundos reais desde o início da run). */
   time: number;
   status: PlatformStatus;
@@ -310,6 +447,8 @@ export interface PlatformState {
   bullets: PBullet[];
   /** Tiros escalonados aguardando o atraso (arpejo do Piano). */
   pending: PPendingShot[];
+  /** Projéteis vivos da explosão carregada (C). */
+  blastShots: PBlastShot[];
   shocks: PShock[];
   events: PlatformEvent[];
   stats: PlatformStats;
@@ -385,8 +524,11 @@ export function createPlatformGame(timeline: Timeline, opts: PlatformOptions = {
       hitFlash: 0,
       fireCd: 0,
       dashT: 0,
-      dashCd: 0,
-      dashDir: 1,
+      dashReady: true,
+      dashDirX: 1,
+      dashDirY: 0,
+      charge: 0,
+      swingAng: 0,
       gliding: false,
       safeX: 90,
       safeY: GROUND_Y,
@@ -399,7 +541,9 @@ export function createPlatformGame(timeline: Timeline, opts: PlatformOptions = {
     enemies: [],
     bullets: [],
     pending: [],
+    blastShots: [],
     shocks: [],
+    bossHazards: [],
     events: [],
     stats: {
       score: 0,
@@ -738,6 +882,8 @@ export function stepPlatform(state: PlatformState, dt: number, input: PlatformIn
   if (checkDeath(state)) return;
   updateBullets(state, dt);
   if (checkDeath(state)) return;
+  updateBlastShots(state, dt);
+  if (state.status !== 'playing') return;
   updateShocks(state, dt);
   if (checkDeath(state)) return;
   decay(state, dt);
@@ -758,8 +904,8 @@ function updatePlayer(state: PlatformState, dt: number, input: PlatformInput): v
   p.invuln = Math.max(0, p.invuln - dt);
   p.fireCd = Math.max(0, p.fireCd - dt);
   p.hitFlash = Math.max(0, p.hitFlash - dt);
-  p.dashCd = Math.max(0, p.dashCd - dt);
   p.shootAnim = Math.max(0, p.shootAnim - dt);
+  p.charge = Math.min(1, p.charge + dt / P_CHARGE_TIME);
   state.gateHintCd = Math.max(0, state.gateHintCd - dt);
 
   // mira livre (mouse)
@@ -776,16 +922,23 @@ function updatePlayer(state: PlatformState, dt: number, input: PlatformInput): v
 
   p.jumpBuffer = input.jumpPressed ? P_JUMP_BUFFER : Math.max(0, p.jumpBuffer - dt);
 
-  // Investida (sigilo do Drummer)
-  if (input.dashPressed && state.abilities.dash && p.dashCd <= 0 && p.dashT <= 0) {
+  // Investida (Shift): na direção das setas/direcionais apertadas (8 direções).
+  // Sem nenhuma direcional apertada, investe para onde está olhando (facing).
+  if (input.dashPressed && state.abilities.dash && p.dashReady && p.dashT <= 0) {
+    const vy = (input.down ? 1 : 0) - (input.up ? 1 : 0);
+    let ddx = dir;
+    let ddy = vy;
+    if (ddx === 0 && ddy === 0) ddx = p.facing;
+    const dlen = Math.hypot(ddx, ddy) || 1;
+    p.dashDirX = ddx / dlen;
+    p.dashDirY = ddy / dlen;
     p.dashT = P_DASH_TIME;
-    p.dashCd = P_DASH_CD;
-    p.dashDir = dir !== 0 ? dir : p.facing;
+    p.dashReady = false;
     p.invuln = Math.max(p.invuln, P_DASH_INVULN);
     p.vy = 0;
     p.vx = 0;
     p.gliding = false;
-    state.events.push({ type: 'dash', x: p.x, y: p.y - 22 });
+    state.events.push({ type: 'dash', x: p.x, y: p.y - 22, dx: p.dashDirX, dy: p.dashDirY });
   }
 
   // Salto (e Salto Vocal no ar)
@@ -810,11 +963,15 @@ function updatePlayer(state: PlatformState, dt: number, input: PlatformInput): v
   // salto variável: soltar cedo corta o impulso
   if (!input.jumpHeld && p.vy < -P_JUMP_V * 0.45 && p.dashT <= 0) p.vy = -P_JUMP_V * 0.45;
 
-  if (p.dashT > 0) {
+  const dashing = p.dashT > 0;
+  if (dashing) {
+    // percorre exatamente P_DASH_DIST em P_DASH_TIME: no último passo parcial a
+    // velocidade é escalada para sobrar só o tempo restante da investida
+    const activeT = Math.min(dt, p.dashT);
     p.dashT = Math.max(0, p.dashT - dt);
-    p.vx = p.dashDir * P_DASH_SPEED;
-    p.vy = 0;
-    if (p.dashT <= 0) p.vx = p.dashDir * P_MOVE_SPEED;
+    const scale = dt > 0 ? activeT / dt : 0;
+    p.vx = p.dashDirX * P_DASH_SPEED * scale;
+    p.vy = p.dashDirY * P_DASH_SPEED * scale;
   } else {
     const target = dir * P_MOVE_SPEED;
     const accel = (p.onGround ? P_ACCEL_GROUND : P_ACCEL_AIR) * dt;
@@ -826,7 +983,10 @@ function updatePlayer(state: PlatformState, dt: number, input: PlatformInput): v
   // eixo X
   const hitX = moveX(p, P_PLAYER_W / 2, P_PLAYER_H, p.vx * dt, solids, barrier);
   if (hitX) {
-    if (p.dashT > 0) p.dashT = 0;
+    if (dashing) {
+      p.dashT = 0;
+      p.vy = 0;
+    }
     if (barrier && room.gate && input.right && p.x + P_PLAYER_W / 2 >= barrier.x - 1.5 && state.gateHintCd <= 0) {
       state.gateHintCd = 1.6;
       state.events.push({ type: 'gate', x: barrier.x, y: p.y - 80, ability: room.gate });
@@ -834,8 +994,8 @@ function updatePlayer(state: PlatformState, dt: number, input: PlatformInput): v
     p.vx = 0;
   }
 
-  // eixo Y (pulado durante a investida: ela é horizontal)
-  if (p.dashT <= 0) {
+  // eixo Y (pulado durante a investida horizontal: ela flutua na altura)
+  if (!dashing) {
     const wasGround = p.onGround;
     p.onGround = false;
     const prevVy = p.vy;
@@ -852,7 +1012,56 @@ function updatePlayer(state: PlatformState, dt: number, input: PlatformInput): v
     } else if (res.hitCeil) {
       p.vy = 0;
     }
+  } else if (p.dashDirY !== 0) {
+    // investida para cima/baixo/diagonal: desloca em Y com colisão (sem gravidade)
+    const wasGround = p.onGround;
+    p.onGround = false;
+    const vyNow = p.vy;
+    const res = moveY(p, P_PLAYER_W / 2, P_PLAYER_H, p.vy * dt, solids, room.platforms, barrier);
+    if (res.landedSolid || res.landedOneway) {
+      if (!wasGround && vyNow > 280) state.events.push({ type: 'land', x: p.x, y: p.y, vy: vyNow });
+      p.vy = 0;
+      p.onGround = true;
+      p.dashT = 0;
+      p.airJumps = state.abilities.doubleJump ? 1 : 0;
+      if (res.landedSolid && solidUnder(room, p.x, p.y, 26) && p.x > 40 && p.x < room.width - 40) {
+        p.safeX = p.x;
+        p.safeY = p.y;
+      }
+    } else if (res.hitCeil) {
+      p.vy = 0;
+      p.dashT = 0;
+    }
   }
+
+  // fim da investida (sem bater na parede): sai com um resto de velocidade horizontal
+  if (dashing && p.dashT <= 0 && !hitX) {
+    p.vx = p.dashDirX * P_MOVE_SPEED;
+    p.vy = 0;
+  }
+
+  // Quicar no CHEFE: caindo em cima do corpo (parte de cima do círculo), o jogador
+  // dá um impulso para cima e recupera a investida e o salto duplo.
+  if (state.boss && p.vy > 0) {
+    const b = state.boss;
+    const topZone = b.y - b.radius * 0.98;
+    if (
+      p.y >= topZone - 10 &&
+      p.y <= b.y - b.radius * 0.2 &&
+      Math.abs(p.x - b.x) <= b.radius * 0.85
+    ) {
+      p.vy = -P_STOMP_V;
+      p.onGround = false;
+      p.dashT = 0;
+      p.dashReady = true;
+      p.airJumps = state.abilities.doubleJump ? 1 : 0;
+      p.gliding = false;
+      state.events.push({ type: 'stomp', x: p.x, y: topZone });
+    }
+  }
+
+  // tocar o chão recarrega a investida (não há recarga por tempo)
+  if (p.onGround) p.dashReady = true;
 
   // coyote time
   p.coyote = p.onGround ? P_COYOTE : Math.max(0, p.coyote - dt);
@@ -865,6 +1074,7 @@ function updatePlayer(state: PlatformState, dt: number, input: PlatformInput): v
     p.vy = 0;
     p.onGround = true;
     p.dashT = 0;
+    p.dashReady = true;
     p.gliding = false;
     if (!state.sandbox) {
       state.events.push({ type: 'pit', x: p.x, y: p.y });
@@ -874,13 +1084,15 @@ function updatePlayer(state: PlatformState, dt: number, input: PlatformInput): v
     }
   }
 
-  // golpe de espada (livre, sem relação com o beat): arco na direção da mira
-  if (input.shoot && p.fireCd <= 0 && p.dashT <= 0) {
+  // golpe de espada (livre, sem relação com o beat): X = na direção em que olha
+  // (facing); mouse = na direção da mira do cursor.
+  if ((input.attack || input.shoot) && p.fireCd <= 0 && p.dashT <= 0) {
     p.fireCd = P_SWORD_CD;
     p.shootAnim = P_SWORD_ANIM;
     const cx = p.x;
     const cy = p.y - P_PLAYER_H / 2;
-    const aimAng = Math.atan2(p.aimY, p.aimX);
+    const aimAng = input.shoot ? Math.atan2(p.aimY, p.aimX) : p.facing >= 0 ? 0 : Math.PI;
+    p.swingAng = aimAng;
     let hitAny = false;
     for (const e of state.enemies) {
       if (e.hp <= 0) continue;
@@ -938,9 +1150,64 @@ function updatePlayer(state: PlatformState, dt: number, input: PlatformInput): v
       b.life = 0;
       if (b.cls) state.events.push({ type: 'hit', x: b.x, y: b.y, cls: b.cls });
     }
+    // no modo boss a lâmina também corta os orbes de vibrato do Vocal
+    for (const h of state.bossHazards) {
+      if (h.kind !== 'orb' || !h.live || h.life <= 0) continue;
+      const hx = h.x - cx;
+      const hy = h.y - cy;
+      const hd = Math.hypot(hx, hy);
+      if (hd > P_SWORD_RANGE + h.hw) continue;
+      if (hd > 6 && Math.abs(angleDiff(Math.atan2(hy, hx), aimAng)) > P_SWORD_ARC) continue;
+      h.life = 0;
+      hitAny = true;
+      state.events.push({ type: 'hit', x: h.x, y: h.y, cls: h.cls });
+    }
     state.stats.shotsFired++;
     if (hitAny) state.stats.hits++;
     state.events.push({ type: 'sword', x: cx, y: cy, angle: aimAng, hit: hitAny });
+  }
+
+  // EXPLOSÃO CARREGADA (C): com a barra cheia, dispara um leque de projéteis na
+  // direção em que o jogador está olhando (facing). Cada projétil vai até a parede
+  // lateral (mirando pontos espalhados pela altura da parede) e só estoura lá;
+  // no caminho fere inimigos/chefe e limpa projéteis/orbes.
+  if (input.blastPressed && p.charge >= 1 && p.dashT <= 0) {
+    p.charge = 0;
+    const dirX = p.facing >= 0 ? 1 : -1;
+    const roomNow = currentRoom(state);
+    const wallX = dirX > 0 ? roomNow.width : 0;
+    const ox = p.x + dirX * 16;
+    const oy = p.y - P_PLAYER_H / 2;
+    for (let i = 0; i < P_BLAST_COUNT; i++) {
+      const t = P_BLAST_COUNT > 1 ? i / (P_BLAST_COUNT - 1) : 0.5;
+      const ty = P_BLAST_FAN_TOP + (P_BLAST_FAN_BOTTOM - P_BLAST_FAN_TOP) * t;
+      const dx = wallX - ox;
+      const dy = ty - oy;
+      const len = Math.hypot(dx, dy) || 1;
+      state.blastShots.push({
+        x: ox,
+        y: oy,
+        vx: (dx / len) * P_BLAST_SPEED,
+        vy: (dy / len) * P_BLAST_SPEED,
+        radius: P_BLAST_RADIUS,
+        damage: P_BLAST_DAMAGE,
+        dirX,
+        wallX,
+        hitIds: [],
+        hitBoss: false,
+        hitAny: false,
+        age: 0,
+        seed: i * 1.7 + (dirX > 0 ? 0 : 2.3),
+      });
+    }
+    state.events.push({
+      type: 'blast',
+      x: ox,
+      y: oy,
+      angle: dirX > 0 ? 0 : Math.PI,
+      radius: P_BLAST_BURST_RADIUS * 0.75,
+      hit: false,
+    });
   }
 
   // sigilo da sala
@@ -1004,7 +1271,9 @@ export function enterRoom(state: PlatformState, index: number, from: 'left' | 'r
   state.enemies = [];
   state.bullets = [];
   state.pending = [];
+  state.blastShots = [];
   state.shocks = [];
+  state.bossHazards = [];
   state.classCounts = emptyCounts();
   state.nextSpawnIn = 1.0;
   state.gateHintCd = 0;
@@ -1018,6 +1287,7 @@ export function enterRoom(state: PlatformState, index: number, from: 'left' | 'r
   p.coyote = 0;
   p.jumpBuffer = 0;
   p.dashT = 0;
+  p.dashReady = true;
   p.gliding = false;
   p.invuln = Math.max(p.invuln, 0.8);
   p.safeX = p.x;
@@ -1193,6 +1463,7 @@ export function setSandboxClass(state: PlatformState, cls: ChannelId | null): vo
   state.enemies = [];
   state.bullets = [];
   state.pending = [];
+  state.blastShots = [];
   state.shocks = [];
   state.classCounts = emptyCounts();
   state.nextSpawnIn = 0.6;
@@ -2200,6 +2471,104 @@ function updateBullets(state: PlatformState, dt: number): void {
   state.bullets = state.bullets.filter((b) => b.life > 0);
 }
 
+/**
+ * Rajada da explosão carregada (C): cada projétil viaja em linha reta pela sala,
+ * fere inimigos/chefe (uma vez cada, atravessando) e apaga projéteis/orbes no
+ * caminho; só estoura ao bater na lateral (limite da sala, sólido ou portal).
+ */
+function updateBlastShots(state: PlatformState, dt: number): void {
+  if (state.blastShots.length === 0) return;
+  const room = currentRoom(state);
+  const barrier = gateBarrier(state, room);
+  const alive: PBlastShot[] = [];
+  for (const s of state.blastShots) {
+    s.age += dt;
+    let burst = false;
+    let bx = s.x;
+    let by = s.y;
+    const stepDist = Math.hypot(s.vx, s.vy) * dt;
+    const steps = Math.max(1, Math.ceil(stepDist / 9));
+    const sdt = dt / steps;
+    for (let k = 0; k < steps && !burst; k++) {
+      const nx = s.x + s.vx * sdt;
+      const ny = s.y + s.vy * sdt;
+      // a) parede lateral da sala: estoura exatamente na lateral
+      if (s.dirX > 0 ? nx + s.radius >= s.wallX : nx - s.radius <= s.wallX) {
+        bx = s.wallX;
+        by = clamp(ny, 0, ROOM_H);
+        burst = true;
+        break;
+      }
+      // b) sólido/portal trancado no caminho: estoura onde bateu
+      if (circleHitsRects(nx, ny, s.radius, room.solids, barrier)) {
+        bx = s.x;
+        by = s.y;
+        burst = true;
+        break;
+      }
+      s.x = nx;
+      s.y = ny;
+
+      // c) inimigos: atravessa, ferindo cada um uma vez
+      for (const e of state.enemies) {
+        if (e.hp <= 0 || s.hitIds.includes(e.id)) continue;
+        const cxp = clamp(s.x, e.x - e.w / 2, e.x + e.w / 2);
+        const cyp = clamp(s.y, e.y - e.h, e.y);
+        if (Math.hypot(s.x - cxp, s.y - cyp) > s.radius + 1) continue;
+        s.hitIds.push(e.id);
+        if (!s.hitAny) {
+          e.ivx += s.dirX * 360;
+          if (e.flying) e.ivy -= 120;
+        }
+        s.hitAny = true;
+        damageEnemy(state, e, s.damage, cxp, cyp);
+      }
+
+      // d) chefe: cada projétil fere uma vez (até o chefe ficar invulnerável/derrotado)
+      const boss = state.boss;
+      if (boss && !s.hitBoss && boss.invuln <= 0) {
+        if (Math.hypot(s.x - boss.x, s.y - boss.y) <= s.radius + boss.radius) {
+          s.hitBoss = true;
+          s.hitAny = true;
+          damageBoss(state, s.damage, s.x, s.y);
+          if (state.status !== 'playing') return;
+        }
+      }
+
+      // e) projéteis inimigos: apaga sem parar
+      for (const bl of state.bullets) {
+        if (bl.friendly || bl.life <= 0) continue;
+        if (Math.hypot(s.x - bl.x, s.y - bl.y) > s.radius + bl.radius) continue;
+        bl.life = 0;
+        s.hitAny = true;
+        if (bl.cls) state.events.push({ type: 'hit', x: bl.x, y: bl.y, cls: bl.cls });
+      }
+
+      // f) orbes de vibrato do Vocal
+      for (const h of state.bossHazards) {
+        if (h.kind !== 'orb' || !h.live || h.life <= 0) continue;
+        if (Math.hypot(s.x - h.x, s.y - h.y) > s.radius + h.hw) continue;
+        h.life = 0;
+        s.hitAny = true;
+        state.events.push({ type: 'hit', x: h.x, y: h.y, cls: h.cls });
+      }
+    }
+    if (burst) {
+      state.events.push({
+        type: 'blastBurst',
+        x: bx,
+        y: by,
+        angle: Math.atan2(s.vy, s.vx),
+        radius: P_BLAST_BURST_RADIUS,
+        hit: s.hitAny,
+      });
+    } else {
+      alive.push(s);
+    }
+  }
+  state.blastShots = alive;
+}
+
 function updateShocks(state: PlatformState, dt: number): void {
   const p = state.player;
   for (const s of state.shocks) {
@@ -2265,12 +2634,22 @@ function decay(state: PlatformState, dt: number): void {
 // ============================================================================
 
 /**
- * Ajustes do chefe (dano, velocidades, limites).
- * IMPORTANTE: o chefe NÃO tem padrões de ataque inventados nem cooldowns fixos.
- * Cada batida (onset) de um canal ativo dispara o ataque daquele instrumento, e a
- * FORÇA do ataque (quantos projéteis, tamanho, velocidade, dano) vem direto do
- * sinal da música: intensidade do canal (alto/baixo) + força do acento (onset).
- * O movimento e o tamanho do corpo seguem a energia (RMS) da faixa.
+ * Ajustes do chefe.
+ *
+ * FILOSOFIA (v5): o chefe não atira sem parar — ele "toca" um instrumento por vez,
+ * como um chefe de Cuphead, sempre EM CIMA de uma batida real do próprio canal:
+ *  - BATIDA DO CANAL: cada golpe é marcado para uma das próximas batidas (onset) do
+ *    canal, entre minLead e maxLead segundos à frente, e só se o canal estiver
+ *    tocando naquela batida (canal calado não ataca).
+ *  - AVISO: o telegrafo (hazard com delay = lead) aparece na hora e conta até a
+ *    batida; a fila entre instrumentos mistura espera, intensidade e acento.
+ *  - GOLPE: dispara quando o delay zera (a batida toca), com força
+ *    `power = weightIntensity * intensidade + weightAccent * acento`.
+ *  - RESPIRO: depois de atacar, o instrumento pula 1 batida própria (golpe forte)
+ *    ou 2 (fraco) — o ritmo sai do canal, não de um cooldown fixo.
+ *  - UM POR VEZ: enquanto um golpe acontece (aviso + efeito + recuperação curta) o
+ *    chefe não começa outro; assim a música densa não vira enxurrada de projéteis.
+ * O corpo continua dirigido pela energia (RMS) da faixa — isso é só movimento.
  */
 export const BOSS_TUNING = {
   hpPerSecond: 14,
@@ -2281,14 +2660,46 @@ export const BOSS_TUNING = {
   contactDamage: 12,
   contactCd: 0.7,
   phaseInvuln: 0.9,
-  /** Teto de projéteis simultâneos (só para não travar em músicas muito densas). */
-  bulletCap: 140,
   /** Peso da intensidade do canal x força do acento no "power" do golpe (0..1). */
   weightIntensity: 0.65,
   weightAccent: 0.35,
-  /** Quanto a energia da música move/levanta o corpo do chefe (px). */
-  energyLift: 70,
+  // (movimento do corpo: ver BOSS_MOTION em bossMotion.ts — IA guiada por envelopes do RMS)
+  // --- ritmo dos golpes (v5): o chefe ataca NAS BATIDAS reais de cada canal ---
+  /** Aviso mínimo antes da batida (s): tempo de ler o telegrafo e se preparar. */
+  minLead: 0.34,
+  /** O chefe só marca golpe para batidas do canal dentro deste horizonte (s). */
+  maxLead: 0.95,
+  /** Força (0..1) a partir da qual o instrumento só pula 1 batida própria depois de atacar; abaixo, pula 2. */
+  strongPower: 0.55,
+  /** Fila de escolha entre instrumentos prontos: peso da intensidade do canal (o resto é o tempo de espera). */
+  queueIntensity: 0.45,
+  /** Acento da batida na fila de escolha: piso + mistura * acento. */
+  queueAccentFloor: 0.7,
+  queueAccentMix: 0.6,
+  /** Teto do tempo de espera (s) que entra na fila. */
+  queueWaitCap: 4,
+  /** Duração dos orbes de vibrato do Vocal (s). */
+  orbLife: 4.5,
+  /** Orbes de vibrato vivos ao mesmo tempo (o Vocal espera se o céu estiver cheio). */
+  orbCap: 5,
+  /** Teto de avisos/golpes vivos ao mesmo tempo (proteção). */
+  hazardCap: 24,
 };
+
+/** Instrumento -> tipo do golpe que ele toca no modo boss. */
+export const BOSS_MOVE_KIND: Record<ChannelId, BossHazardKind> = {
+  drummer: 'shock',
+  basser: 'column',
+  guiter: 'lane',
+  synth: 'chord',
+  vox: 'orb',
+  piano: 'key',
+};
+
+/** Força do golpe (0..1): mistura contínua do volume do canal com o acento da batida. */
+export function bossPower(amp: number, accent: number): number {
+  return clamp(BOSS_TUNING.weightIntensity * amp + BOSS_TUNING.weightAccent * accent, 0, 1);
+}
 
 function makeBossWorld(timeline: Timeline, seed: number): WorldDef {
   const W = 1280; // exatamente uma tela (VIEW_W): câmera fixa
@@ -2327,6 +2738,7 @@ export function createBossGame(timeline: Timeline, opts: PlatformOptions = {}): 
   state.enemies = [];
   state.classCounts = emptyCounts();
   state.nextSpawnIn = Infinity;
+  state.bossHazards = [];
   // no duelo contra o chefe o jogador tem todo o kit de movimento
   state.abilities = { dash: true, doubleJump: true, glide: true };
   const p = state.player;
@@ -2336,6 +2748,8 @@ export function createBossGame(timeline: Timeline, opts: PlatformOptions = {}): 
   p.safeY = GROUND_Y;
   p.airJumps = 1;
   const hpMax = clamp(Math.round(timeline.duration * BOSS_TUNING.hpPerSecond), BOSS_TUNING.hpMin, BOSS_TUNING.hpMax);
+  const motion = createBossMotion(760, BOSS_TUNING.y);
+  primeBossMotion(motion, clamp(frameAt(timeline, 0).energy, 0, 1));
   state.boss = {
     x: 760,
     y: BOSS_TUNING.y,
@@ -2348,132 +2762,318 @@ export function createBossGame(timeline: Timeline, opts: PlatformOptions = {}): 
     contactCd: 0,
     phaseKey: '',
     phaseIndex: 0,
+    lastAttack: { drummer: -99, basser: -99, guiter: -99, synth: -99, vox: -99, piano: -99 },
+    nextBeatAt: emptyCounts(),
+    act: null,
+    motion,
   };
   return state;
 }
 
+function bossHazard(
+  kind: BossHazardKind,
+  cls: ChannelId,
+  x: number,
+  y: number,
+  hw: number,
+  hh: number,
+  delay: number,
+  damage: number,
+  power: number,
+  extra: Partial<PBossHazard> = {},
+): PBossHazard {
+  return {
+    kind,
+    cls,
+    x,
+    y,
+    hw,
+    hh,
+    vx: 0,
+    vy: 0,
+    speed: 0,
+    delay,
+    delay0: Math.max(1e-3, delay),
+    life: 0,
+    life0: 0,
+    damage,
+    power,
+    hit: false,
+    live: false,
+    done: false,
+    ...extra,
+  };
+}
+
+/** Orbes de vibrato do Vocal ainda vivos (inclusive os já avisados). */
+function liveOrbCount(state: PlatformState): number {
+  let n = 0;
+  for (const h of state.bossHazards) if (h.kind === 'orb' && h.life > 0) n++;
+  return n;
+}
+
 /**
- * Ataque de um instrumento do chefe. Dispara em CADA batida (onset) do canal dele,
- * e a força sai do próprio sinal da música:
- *   amp    = intensidade do canal agora (0..1, o "alto/baixo" do instrumento)
- *   accent = força do acento (onset) desta batida (0..1)
- * `power` = mistura dos dois (BOSS_TUNING.weightIntensity/weightAccent) e escala
- * quantidade de projéteis, tamanho, velocidade e dano de forma contínua:
- * música calma = 1 tiro pequeno e lento; música forte = vários, maiores e rápidos.
+ * Marca o golpe de um instrumento: cria os AVISOS (hazards com `delay` até a batida)
+ * e o `act` do chefe. O golpe em si dispara sozinho quando o delay de cada hazard
+ * zera (na batida do canal). `amp` = intensidade do canal na batida; `accent` =
+ * acento da batida escolhida. `lead` = segundos até essa batida (aviso).
  */
-function bossAttack(state: PlatformState, b: PBoss, c: ChannelId, amp: number, accent: number): void {
+function beginBossMove(state: PlatformState, b: PBoss, c: ChannelId, lead: number, amp: number, accent: number): void {
   const room = currentRoom(state);
+  const W = room.width;
   const p = state.player;
-  const px = p.x;
-  const py = p.y - P_PLAYER_H / 2;
-  const aim = Math.atan2(py - b.y, px - b.x);
-  const power = clamp(BOSS_TUNING.weightIntensity * amp + BOSS_TUNING.weightAccent * accent, 0, 1);
+  const power = bossPower(amp, accent);
+  let tail = 0.14; // ocupação depois da batida (golpe + recuperação curta)
+  const push = (h: PBossHazard) => {
+    if (state.bossHazards.length < BOSS_TUNING.hazardCap) state.bossHazards.push(h);
+  };
+
   switch (c) {
     case 'drummer': {
-      // ondas rasteiras para os dois lados do corpo; mais forte = mais rápidas/grandes
-      const sp = 180 + 170 * power;
-      const rad = 12 + 12 * power;
-      for (const dirS of [-1, 1]) {
-        enemyBullet(state, 'drummer', 'wave', b.x + dirS * 40, GROUND_Y - 12, dirS * sp, 0, rad, 5 + 6 * power, 5.2);
-      }
-      state.events.push({ type: 'enemyShoot', x: b.x, y: GROUND_Y - 10, cls: 'drummer' });
+      // Batida no chão: anel de choque no lugar onde você está (pule ou saia da área)
+      const maxR = 150 + 190 * power;
+      const speed = 420 + 160 * power;
+      push(
+        bossHazard('shock', c, clamp(p.x, 60, W - 60), GROUND_Y, maxR, 0, lead, Math.round(7 + 7 * power), power, {
+          speed,
+        }),
+      );
+      tail = 0.14;
       break;
     }
     case 'basser': {
-      // orbes de grave mirados: 1 (baixo calmo) a 3 (baixo forte)
-      const n = 1 + Math.round(amp * 2);
-      const spread = 0.12 + 0.16 * amp;
-      const sp = 190 + 140 * power;
-      for (let k = 0; k < n; k++) {
-        const a = aim + (k - (n - 1) / 2) * spread;
-        enemyBullet(
-          state,
-          'basser',
-          'bass',
-          b.x + Math.cos(a) * 60,
-          b.y + Math.sin(a) * 60,
-          Math.cos(a) * sp,
-          Math.sin(a) * sp,
-          7 + 6 * power,
-          6 + 6 * power,
-          5.2,
-        );
-      }
-      state.events.push({ type: 'enemyShoot', x: b.x, y: b.y, cls: 'basser' });
+      // Coluna de grave: trava no seu X e desce do céu até o chão (saia para o lado)
+      const hw = 34 + 46 * power;
+      push(
+        bossHazard('column', c, clamp(p.x, 40, W - 40), GROUND_Y, hw, GROUND_Y, lead, Math.round(9 + 7 * power), power, {
+          life: 0.24,
+          life0: 0.24,
+        }),
+      );
+      tail = 0.14;
       break;
     }
     case 'guiter': {
-      // crescente na direção do jogador, na altura dele; acento forte = segundo corte espelhado
-      const dirS = px >= b.x ? 1 : -1;
-      const y = clamp(py, 60, GROUND_Y - 22);
-      const sp = 260 + 220 * power;
-      const rad = 10 + 8 * power;
-      enemyBullet(state, 'guiter', 'slash', b.x + dirS * 56, y, dirS * sp, 0, rad, 6 + 6 * power, 3.2);
-      if (power > 0.65) {
-        const y2 = clamp(y + (y > GROUND_Y - 130 ? -86 : 86), 50, GROUND_Y - 22);
-        enemyBullet(state, 'guiter', 'slash', b.x + dirS * 56, y2, dirS * sp, 0, rad, 5 + 5 * power, 3.2);
-      }
-      state.events.push({ type: 'slash', x: b.x, y, dir: dirS, finisher: power > 0.65, cls: 'guiter' });
+      // Corte horizontal na sua altura: faixa atravessando a arena (suba ou desça da faixa)
+      const laneY = clamp(p.y - P_PLAYER_H / 2, 110, GROUND_Y - 40);
+      const hh = 10 + 16 * power;
+      push(
+        bossHazard('lane', c, W / 2, laneY, W / 2, hh, lead, Math.round(8 + 6 * power), power, {
+          life: 0.16,
+          life0: 0.16,
+        }),
+      );
+      tail = 0.14;
       break;
     }
     case 'synth': {
-      // notas miradas: 1 (calmo) a 4 (forte), abrindo em leque conforme a intensidade
-      const n = 1 + Math.round(amp * 3);
-      const sp = 170 + 130 * power;
+      // Acorde em arpejo: 2..4 colunas em 7 faixas; a sua faixa é a primeira, as outras abrem em leque
+      const n = 2 + Math.round(2 * power);
+      const colW = W / 7;
+      const pc = clamp(Math.floor(p.x / colW), 0, 6);
+      const offs = [0, 2, -2, 3, -3, 1];
+      const hw = 42 + 14 * power;
+      const stagger = 0.09;
       for (let k = 0; k < n; k++) {
-        const a = aim + (k - (n - 1) / 2) * (0.16 + 0.12 * amp);
-        enemyBullet(
-          state,
-          'synth',
-          'note',
-          b.x + Math.cos(a) * 58,
-          b.y + Math.sin(a) * 58,
-          Math.cos(a) * sp,
-          Math.sin(a) * sp,
-          4 + 4 * power,
-          5 + 4 * power,
-          5.0,
+        const col = (((pc + offs[k]!) % 7) + 7) % 7;
+        const x = (col + 0.5) * colW;
+        push(
+          bossHazard('chord', c, x, GROUND_Y, hw, GROUND_Y, lead + k * stagger, Math.round(7 + 6 * power), power, {
+            life: 0.18,
+            life0: 0.18,
+          }),
         );
       }
-      state.events.push({ type: 'enemyShoot', x: b.x, y: b.y, cls: 'synth' });
-      break;
-    }
-    case 'vox': {
-      // vibrato: 2 notas (voz baixa) a 5 notas (voz forte) em leque agudo
-      const n = 2 + Math.round(amp * 3);
-      const spread = 0.2 + 0.16 * amp;
-      const sp = 225 + 130 * power;
-      for (let k = 0; k < n; k++) {
-        const a = aim + (k - (n - 1) / 2) * spread;
-        enemyBullet(
-          state,
-          'vox',
-          'vibrato',
-          b.x + Math.cos(a) * 58,
-          b.y + Math.sin(a) * 58,
-          Math.cos(a) * sp,
-          Math.sin(a) * sp,
-          4 + 3 * power,
-          4 + 4 * power,
-          3.4,
-        );
-      }
-      state.events.push({ type: 'enemyShoot', x: b.x, y: b.y, cls: 'vox' });
+      tail = (n - 1) * stagger + 0.16;
       break;
     }
     case 'piano': {
-      // teclas caindo ao redor do jogador: 1 (tecla fraca) a 5 (acorde forte)
-      const n = 1 + Math.round(amp * 4);
-      const gapX = 54 + 36 * power;
-      const vy = 150 + 150 * power;
+      // Teclas caindo em cascata: 3..6 teclas com vãos, alternando aos lados de você
+      const n = 3 + Math.round(3 * power);
+      const step = 104 + 26 * power;
+      const hw = 21 + 3 * power;
+      const hh = 18;
+      const fall = 760 + 280 * power;
+      const stagger = 0.14;
+      const span = W - 72;
+      const offs = [0, 1, -1, 2, -2, 3];
       for (let k = 0; k < n; k++) {
-        const x = clamp(px + (k - (n - 1) / 2) * gapX, 30, room.width - 30);
-        enemyBullet(state, 'piano', 'note', x, 46, 0, vy, 5 + 3 * power, 5 + 5 * power, 6.0);
+        let x = p.x + offs[k]! * step;
+        x = 36 + ((((x - 36) % span) + span) % span); // teclado cíclico: dá a volta na arena
+        push(
+          bossHazard('key', c, x, -hh - 6, hw, hh, lead + k * stagger, Math.round(7 + 6 * power), power, {
+            speed: fall,
+            life: 0.16,
+            life0: 0.16,
+          }),
+        );
       }
-      state.events.push({ type: 'enemyShoot', x: b.x, y: b.y, cls: 'piano' });
+      tail = (n - 1) * stagger + 0.16;
+      break;
+    }
+    case 'vox': {
+      // Orbes de vibrato: 1..3 vozes que te perseguem devagar (corte com a espada, corra ou use a investida);
+      // respeitam o teto de orbes vivos para o céu não lotar num trecho só de voz
+      const n = Math.max(1, Math.min(1 + Math.round(2 * power), BOSS_TUNING.orbCap - liveOrbCount(state)));
+      const speed = 85 + 65 * power;
+      const stagger = 0.12;
+      for (let k = 0; k < n; k++) {
+        push(
+          bossHazard('orb', c, b.x, b.y, 12, 12, lead + k * stagger, Math.round(9 + 5 * power), power, {
+            speed,
+            life: BOSS_TUNING.orbLife,
+            life0: BOSS_TUNING.orbLife,
+          }),
+        );
+      }
+      tail = (n - 1) * stagger + 0.16;
       break;
     }
   }
+  b.act = { cls: c, kind: BOSS_MOVE_KIND[c], power, windup: lead, windup0: lead, busy: lead + tail, struck: false };
+}
+
+function rectHitsPlayer(p: PPlayer, x0: number, y0: number, x1: number, y1: number): boolean {
+  return x1 >= p.x - P_PLAYER_W / 2 && x0 <= p.x + P_PLAYER_W / 2 && y1 >= p.y - P_PLAYER_H && y0 <= p.y;
+}
+
+/**
+ * Avisos e golpes do chefe. Cada hazard conta o `delay` (aviso) e, ao zerar, dispara
+ * na batida do canal: anel de choque, coluna, faixa, tecla que cai ou orbe que persegue.
+ */
+function updateBossHazards(state: PlatformState, dt: number): void {
+  if (state.bossHazards.length === 0) return;
+  const b = state.boss;
+  if (!b) return;
+  const p = state.player;
+  const room = currentRoom(state);
+  const keep: PBossHazard[] = [];
+  for (const h of state.bossHazards) {
+    if (!h.live) {
+      // ---- aviso (telegrafo) ----
+      h.delay -= dt;
+      if (h.delay > 1e-9) {
+        keep.push(h);
+        continue;
+      }
+      h.live = true;
+      if (h.kind === 'shock') {
+        // vira a onda de choque viva (state.shocks cuida da expansão e da colisão)
+        const life = Math.max(0.2, (h.hw - 16) / Math.max(1, h.speed));
+        state.shocks.push({
+          x: h.x,
+          y: GROUND_Y,
+          r: 16,
+          maxR: h.hw,
+          speed: h.speed,
+          life,
+          maxLife: life,
+          damage: h.damage,
+          color: ENEMIES.drummer.color,
+          hit: false,
+          cls: 'drummer',
+        });
+        state.events.push({ type: 'slam', x: h.x, y: GROUND_Y, radius: h.hw, cls: 'drummer' });
+        continue;
+      }
+      if (h.kind === 'column' || h.kind === 'chord') {
+        h.life = h.life0;
+        if (Math.abs(p.x - h.x) <= h.hw + P_PLAYER_W / 2) {
+          h.hit = true;
+          damagePlayer(state, h.damage, h.x);
+        }
+        state.events.push({ type: 'bossStrike', x: h.x, y: h.y, cls: h.cls, kind: h.kind });
+        if (state.status !== 'playing') return;
+      } else if (h.kind === 'lane') {
+        h.life = h.life0;
+        state.events.push({ type: 'bossStrike', x: h.x, y: h.y, cls: h.cls, kind: h.kind });
+      } else if (h.kind === 'key') {
+        h.y = -h.hh - 6;
+        state.events.push({ type: 'bossStrike', x: h.x, y: GROUND_Y, cls: h.cls, kind: h.kind });
+      } else {
+        // orbe: nasce na "boca" do chefe, do lado do jogador
+        const side = p.x >= b.x ? 1 : -1;
+        h.x = b.x + side * b.radius * 0.8;
+        h.y = b.y + 6;
+        h.life = h.life0;
+        state.events.push({ type: 'bossStrike', x: h.x, y: h.y, cls: h.cls, kind: h.kind });
+      }
+      keep.push(h);
+      continue;
+    }
+
+    // ---- golpe já disparado ----
+    if (h.kind === 'column' || h.kind === 'chord') {
+      h.life -= dt;
+      if (h.life > 0) keep.push(h);
+      continue;
+    }
+    if (h.kind === 'lane') {
+      h.life -= dt;
+      if (!h.hit && p.invuln <= 0) {
+        const top = h.y - h.hh;
+        const bot = h.y + h.hh;
+        if (p.y - P_PLAYER_H <= bot && p.y >= top) {
+          h.hit = true;
+          // faixa atravessa a arena: empurra para o centro
+          damagePlayer(state, h.damage, p.x < room.width / 2 ? p.x - 1 : p.x + 1);
+          if (state.status !== 'playing') return;
+        }
+      }
+      if (h.life > 0) keep.push(h);
+      continue;
+    }
+    if (h.kind === 'key') {
+      if (!h.done) {
+        h.y += h.speed * dt;
+        if (!h.hit && p.invuln <= 0 && rectHitsPlayer(p, h.x - h.hw, h.y - h.hh, h.x + h.hw, h.y + h.hh)) {
+          h.hit = true;
+          damagePlayer(state, h.damage, h.x);
+          if (state.status !== 'playing') return;
+        }
+        if (h.y + h.hh >= GROUND_Y) {
+          h.y = GROUND_Y - h.hh;
+          h.done = true;
+          h.life = h.life0;
+          if (!h.hit && p.invuln <= 0 && p.onGround && Math.abs(p.x - h.x) <= h.hw + P_PLAYER_W / 2) {
+            h.hit = true;
+            damagePlayer(state, h.damage, h.x);
+            if (state.status !== 'playing') return;
+          }
+          state.events.push({ type: 'slam', x: h.x, y: GROUND_Y, radius: 46, cls: 'piano' });
+        }
+      } else {
+        h.life -= dt;
+        if (h.life <= 0) continue;
+      }
+      keep.push(h);
+      continue;
+    }
+    // orb: persegue o jogador devagar; some ao encostar, ao expirar ou quando a espada corta (life = 0)
+    h.life -= dt;
+    if (h.life <= 0) continue;
+    const dx = p.x - h.x;
+    const dy = p.y - P_PLAYER_H / 2 - h.y;
+    const len = Math.hypot(dx, dy) || 1;
+    h.vx = (dx / len) * h.speed;
+    h.vy = (dy / len) * h.speed;
+    h.x += h.vx * dt;
+    h.y += h.vy * dt;
+    if (!h.hit && p.invuln <= 0) {
+      const nx = clamp(h.x, p.x - P_PLAYER_W / 2, p.x + P_PLAYER_W / 2);
+      const ny = clamp(h.y, p.y - P_PLAYER_H, p.y);
+      const ddx = h.x - nx;
+      const ddy = h.y - ny;
+      if (ddx * ddx + ddy * ddy <= h.hw * h.hw) {
+        h.hit = true;
+        damagePlayer(state, h.damage, h.x);
+        if (state.status !== 'playing') return;
+        continue; // some ao acertar
+      }
+    }
+    keep.push(h);
+  }
+  state.bossHazards = keep;
 }
 
 function damageBoss(state: PlatformState, amount: number, hx: number, hy: number): void {
@@ -2489,7 +3089,10 @@ function damageBoss(state: PlatformState, amount: number, hx: number, hy: number
     state.stats.score += 1000;
     state.bullets = [];
     state.pending = [];
+    state.blastShots = [];
     state.shocks = [];
+    state.bossHazards = [];
+    b.act = null;
     state.events.push({ type: 'bossDown', x: b.x, y: b.y });
     state.events.push({ type: 'win' });
   }
@@ -2514,42 +3117,101 @@ function updateBoss(state: PlatformState, dt: number, frame: Frame, musicTime: n
     b.phaseKey = key;
     b.phaseIndex = secIdx;
     if (!first && state.status === 'playing') {
-      // transição de fase estilo Cuphead: fica invulnerável, limpa os tiros e "ruge"
+      // transição de fase estilo Cuphead: fica invulnerável, limpa avisos/golpes/tiros e "ruge"
       b.invuln = BOSS_TUNING.phaseInvuln;
+      b.act = null;
+      state.bossHazards = [];
       state.bullets = [];
       state.pending = [];
+      state.blastShots = [];
       state.shocks = [];
       state.events.push({ type: 'slam', x: b.x, y: b.y, radius: 150, cls: 'drummer' });
     }
   }
 
-  // movimento dirigido pela ENERGIA (RMS) da música agora: alto = agitado e mais alto na
-  // tela; baixo = lento e mais baixo. O corpo "respira" com o volume da faixa.
+  // movimento dirigido pela IA que analisa o RMS: envelopes rápido (ataques/crescendos)
+  // e lento (tendência) escolhem entre deriva (calmo), arcos (médio), figura-8 (energia
+  // sustentada), investida (crescendo) e mergulho no jogador (pico forte, com aviso no
+  // chão). O corpo continua sendo perigo de contato; quem dispara ataques é o agendador
+  // de batidas (não o movimento).
   const e = clamp(frame.energy, 0, 1);
-  const cx = room.width / 2;
-  const rate = 0.35 + 1.15 * e;
-  const ampX = room.width * (0.15 + 0.19 * e);
-  b.x = cx + Math.sin(b.age * rate) * ampX;
-  b.y = BOSS_TUNING.y - (e - 0.5) * BOSS_TUNING.energyLift + Math.sin(b.age * (1.2 + e)) * (8 + 8 * e);
+  stepBossMotion(b.motion, dt, { energy: e, playerX: p.x, width: room.width });
+  b.x = b.motion.x;
+  b.y = b.motion.y;
 
-  // CADA batida (onset) de um canal ativo dispara o ataque daquele instrumento.
-  // Sem cooldown e sem padrão inventado: o ritmo é o da música e a força vem da
-  // intensidade do canal (alto/baixo) + força do acento da batida.
-  // Durante a transição de fase (invuln) o chefe "carrega" e segura os ataques.
-  if (state.bullets.length < BOSS_TUNING.bulletCap && b.invuln <= 0) {
+  // a música voltou ao início (loop): a fila de batidas puladas recomeça
+  if (musicTime < prevTime - 1e-6) for (const c of CHANNEL_IDS) b.nextBeatAt[c] = 0;
+
+  // transição de fase: o chefe "carrega" (não ataca); os golpes/avisos já foram limpos
+  if (b.invuln > 0) return;
+
+  // 1) avisos e golpes já marcados (contam o delay e disparam na batida do canal)
+  updateBossHazards(state, dt);
+  if (state.status !== 'playing') return;
+
+  // 2) golpe em andamento: windup até a batida + recuperação curta
+  if (b.act) {
+    const act = b.act;
+    act.windup = Math.max(0, act.windup - dt);
+    if (!act.struck && act.windup <= 1e-9) act.struck = true;
+    act.busy -= dt;
+    if (act.busy <= 0) b.act = null;
+  }
+
+  // 3) Livre: marca o próximo golpe NA PRÓXIMA BATIDA de um dos instrumentos. O ritmo
+  //    sai das batidas REAIS de cada canal (nada de carga): o chefe olha as batidas
+  //    à frente (minLead..maxLead), cada instrumento só usa as batidas do PRÓPRIO
+  //    canal, pula 1 batida sua depois de um golpe forte (2 depois de um fraco) e a
+  //    fila entre os prontos mistura espera, intensidade atual e acento da batida.
+  //    O aviso é desenhado já; o golpe dispara quando a batida toca. Um por vez:
+  //    depois da batida o chefe ainda fica ocupado `tail` segundos.
+  if (!b.act) {
     const rhythm = rhythmFor(state, prevTime, musicTime);
+    const dur = state.timeline.duration;
+    let pick: {
+      c: ChannelId;
+      beat: Beat;
+      lead: number;
+      amp: number;
+      power: number;
+      score: number;
+    } | null = null;
     for (const c of CHANNEL_IDS) {
-      if (!frame.active[c]) continue;
-      const fresh = rhythm.fresh[c]!;
-      if (fresh.length === 0) continue;
-      let accent = 0;
-      for (const bt of fresh) accent = Math.max(accent, bt.strength);
-      bossAttack(state, b, c, clamp(frame.intensity[c], 0, 1), accent);
+      if (c === 'vox' && liveOrbCount(state) >= BOSS_TUNING.orbCap) continue;
+      for (const u of rhythm.upcoming[c]!) {
+        if (u.in < BOSS_TUNING.minLead - 1e-6) continue;
+        if (u.in > BOSS_TUNING.maxLead) break;
+        if (u.beat.t < b.nextBeatAt[c]! - 1e-6) continue; // batidas que o instrumento pula depois de atacar
+        // o canal precisa estar TOCANDO na batida (canal calado não ataca, mesmo com um
+        // transiente solto); volume do canal NO MOMENTO DA BATIDA + força do acento
+        const beatFrame = frameAt(state.timeline, u.beat.t);
+        if (!beatFrame.active[c]) continue;
+        const amp = clamp(beatFrame.intensity[c], 0, 1);
+        const power = bossPower(amp, u.beat.strength);
+        const last = b.lastAttack[c]!;
+        const wait = last > musicTime ? dur - last + musicTime : musicTime - last;
+        const score =
+          (0.2 + Math.min(BOSS_TUNING.queueWaitCap, Math.max(0, wait))) *
+          (BOSS_TUNING.queueIntensity + (1 - BOSS_TUNING.queueIntensity) * amp) *
+          (BOSS_TUNING.queueAccentFloor + BOSS_TUNING.queueAccentMix * u.beat.strength);
+        if (!pick || score > pick.score) pick = { c, beat: u.beat, lead: u.in, amp, power, score };
+        break; // a próxima batida elegível do canal já é a melhor dele
+      }
+    }
+    if (pick) {
+      const c = pick.c;
+      beginBossMove(state, b, c, pick.lead, pick.amp, pick.beat.strength);
+      const skip = pick.power >= BOSS_TUNING.strongPower ? 1 : 2;
+      const list = beatsOf(state.timeline, c);
+      const idx = list.indexOf(pick.beat);
+      b.lastAttack[c] = pick.beat.t;
+      b.nextBeatAt[c] = idx >= 0 && idx + skip + 1 < list.length ? list[idx + skip + 1]!.t : Infinity;
     }
   }
 
-  // dano de contato com o corpo do chefe
-  if (b.contactCd <= 0 && p.invuln <= 0) {
+  // 5) dano de contato com o corpo do chefe (quem quica por cima não se fere)
+  const bouncingOffTop = p.vy < 0 && p.y <= b.y - b.radius * 0.25;
+  if (b.contactCd <= 0 && p.invuln <= 0 && !bouncingOffTop) {
     const nx = clamp(b.x, p.x - P_PLAYER_W / 2, p.x + P_PLAYER_W / 2);
     const ny = clamp(b.y, p.y - P_PLAYER_H, p.y);
     const dx = b.x - nx;
@@ -2572,6 +3234,7 @@ export function snapshotPlatform(state: PlatformState): string {
     visited: state.visited,
     enemies: state.enemies.map((e) => [e.id, e.cls, e.x, e.y, e.hp, e.act, e.move, e.beatSeq]),
     bullets: state.bullets.map((b) => [b.x, b.y, b.friendly, b.life, b.kind]),
+    blastShots: state.blastShots.map((b) => [Math.round(b.x), Math.round(b.y)]),
     shocks: state.shocks.map((s) => [s.x, s.y, s.r, s.hit]),
     boss: state.boss ? [Math.round(state.boss.hp), Math.round(state.boss.x), Math.round(state.boss.y), state.boss.phaseIndex] : null,
     stats: state.stats,

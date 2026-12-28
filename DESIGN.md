@@ -104,8 +104,47 @@ manter** — não é descartável. Plano:
   onda de choque, voo híbrido do Basser, saltos/cortes do Guiter, fly-by do Synth,
   botes/curvas do Vocal, glissando/arpejo do Piano). Tudo sincronizado ao canal:
   canal inativo congela timers; ativo executa; impulsos persistem com atrito.
-- **Espada do jogador** (Metroidvania/Modo teste): arco de 86 px, 24 de dano, empurrão
-  curto, corta projéteis inimigos no arco; a Arena mantém o tiro.
+- **Espada do jogador** (Metroidvania/Modo teste/Boss): arco de 86 px, 24 de dano, empurrão
+  curto, corta projéteis inimigos no arco; a Arena mantém o tiro. `X` golpeia na
+  direção em que o jogador olha (`facing`, ângulo 0/π, guardado em `p.swingAng`
+  para o render); o botão esquerdo continua mirando no cursor.
+- **Investida (dash) direcional**: `Shift` usa o vetor unitário das direcionais
+  apertadas (`A/D/W/S` ou setas → 8 direções, inclusive cima/baixo/diagonal, com
+  colisão nos dois eixos); sem direcional, investe para o `facing`. Avanço
+  rápido de **distância fixa** `P_DASH_DIST` = 190 px em `P_DASH_TIME` = 0,12 s
+  (`P_DASH_SPEED` = 190/0,12 ≈ 1583 px/s; no último passo parcial a velocidade é
+  escalada para fechar a distância exata), invulnerável 0,24 s. **Não há recarga
+  por tempo**: `p.dashReady` volta sempre que o jogador toca o chão (`onGround`,
+  inclusive plataformas e ao pousar de um dash vertical/descendente), ao quicar
+  no chefe e ao renascer de um vão; no ar é uma investida por salto.
+  `dashDirX/dashDirY`.
+- **Explosão carregada (C)**: `p.charge` (0..1) enche em `P_CHARGE_TIME` (2,5 s).
+  Cheia, `C` zera a barra e dispara um **leque de projéteis** (`P_BLAST_COUNT` = 9,
+  `state.blastShots`) na direção do `facing`: cada projétil mira um ponto
+  distribuído pela parede lateral (`P_BLAST_FAN_TOP` = 84 até
+  `P_BLAST_FAN_BOTTOM` = `GROUND_Y - 64`), viaja em linha reta a
+  `P_BLAST_SPEED` = 1500 px/s e **só estoura ao bater na lateral** (limite da
+  sala `x = 0`/`room.width`, sólido ou portal trancado) — evento `blastBurst`
+  no impacto. No caminho cada projétil atravessa e fere cada inimigo uma vez
+  (`P_BLAST_DAMAGE` = 24 por projétil, com empurrão), fere o chefe uma vez por
+  projétil e apaga projéteis inimigos e orbes do Vocal (`updateBlastShots`).
+  HUD (`platformHud.ts`) mostra a barra "EXPLOSÃO [C]" e o jogador tem um anel
+  de carga ao redor (brilha quando cheia).
+- **Quicar no chefe**: caindo sobre a parte de cima do círculo do corpo
+  (`vy > 0`, zona superior), o jogador leva impulso (`P_STOMP_V` = 760) e
+  **reseta a investida (`dashReady`) e o salto duplo** (`airJumps`); quem está subindo na zona
+  superior não leva dano de contato. Evento `stomp` + SFX.
+- **Input robusto**: `keyId()` em `src/app/input.ts` normaliza `KeyboardEvent`
+  com `e.code` vazio usando `e.key` e `e.keyCode`/`e.which` (ambientes embutidos
+  entregam `Shift` com `code: ""`; antes o dash nunca disparava). Os listeners de
+  teclado usam fase de captura (`true`) e o primeiro `keydown` é aceito mesmo se
+  vier marcado como `repeat`. Alternativas de investida: `V` e botão direito do
+  mouse. Coberto em `tests/input.test.ts`.
+- **Carregamento em lote**: o seletor (`multiple`) e o drop aceitam vários
+  arquivos; `openFiles()` manda 1 arquivo para o fluxo normal (Demucs quando há
+  WebGPU) e vários para `importFiles()`, que decodifica e salva cada um na
+  biblioteca com progresso e resumo, pulando IDs já existentes para não apagar
+  stems salvos.
 - **Classe assinatura** (`signatureOf`): voz sintetizada em destaque (≥ ~1/3 da faixa
   ativa) vira a assinatura; senão, o canal mais presente. A assinatura nasce elite
   (×1,65 vida, escala 1,12, dano ×1,2, leques maiores) e tem peso ×2,4 no spawner.
@@ -121,10 +160,20 @@ manter** — não é descartável. Plano:
   toca só o stem da classe ("Nenhuma" = mix completo). Com IA não há metrônomo: se a
   música não tem o instrumento, o stem é silencioso e a classe fica parada.
 
-## Modo BOSS — "A Música" (v3)
+## Modo BOSS - "A Música" (v5)
 
 - Arena única de uma tela (1280 px, duas plataformas laterais); jogador com dash, salto duplo, planar e espada.
-- O chefe é a música: corpo central com rosto + 6 orbes (um por instrumento/canal). Fases = seções da faixa (transição invulgar/invulnerável de 0,9 s que limpa os tiros e segura os ataques).
-- Ataques guiados pelo sinal do canal, sem padrões inventados nem cooldown: cada onset (batida) de um canal ativo dispara o ataque daquele instrumento; a força = mistura de intensidade do canal (0,65) e força do acento (0,35), escalando quantidade/tamanho/velocidade/dano continuamente. Formas: Drummer ondas rasteiras nos dois sentidos; Basser orbes mirados (1–3); Guiter crescente na altura do jogador (+2º corte em power > 0,65); Synth notas miradas (1–4); Vocal vibrato (2–5); Piano teclas caindo (1–5).
-- Corpo, movimento, expressão e orbes seguem a energia (RMS) e a intensidade de cada canal (alto = maior/mais agitado/mais alto; baixo = menor/lento/mais baixo).
-- Ajustes em `BOSS_TUNING` e `bossAttack` (`src/core/platformSim.ts`). Testes em `tests/platformSim.test.ts` (modo BOSS e sinal da música).
+- O chefe é a música: corpo central com rosto + 6 orbes (um por instrumento/canal). Fases = seções da faixa (transição invulnerável de 0,9 s que limpa avisos/golpes/orbes e segura os ataques).
+- **Agendamento por batida do canal (v5)**: cada golpe é marcado e disparado numa **batida real do próprio canal** (`beatsOf`: onset > 0,24), sem carga lenta. Com `act === null`, o chefe olha as próximas batidas de cada canal entre `minLead` (0,34 s, telegrafo mínimo para ler e reagir) e `maxLead` (0,95 s), só as batidas em que o canal está de fato tocando (`frameAt(beat).active` — canal calado não ataca nem com transiente solto) e ignora as que o instrumento pulou (`nextBeatAt`). Entre os candidatos escolhe pela fila `(0,2 + min(4, espera desde o último ataque do canal)) * (0,45 + 0,55*intensidade na batida) * (0,7 + 0,6*acento)` (`queue*` em `BOSS_TUNING`). O escolhido cria os hazards com `delay = lead` (o aviso aparece na hora e dispara quando o delay zera, exatamente na batida), ocupa `act` (windup + `tail`) e pula 1 batida própria depois de um golpe forte (`power >= 0,55`) ou 2 depois de um fraco (`strongPower`). A força = `0,65*intensidade + 0,35*acento` (`bossPower`), escalando tamanho, velocidade, quantidade e dano continuamente. Um golpe por vez; no `Forget.mp3` real isso dá ~1,1 golpes/s (190 golpes em 168 s, erro 0 em relação à batida do canal, os 6 instrumentos participando, respiro final quase sem golpes). O Vocal respeita `orbCap` (5 orbes vivos).
+- **Movesets por instrumento** (`BOSS_MOVE_KIND`, `beginBossMove`, `updateBossHazards`):
+  - Drummer → `shock`: anel de choque rasteiro no chão (vira `PShock` em `state.shocks`), `maxR = 150+190*power`, dano 7–14; pule ou saia da área.
+  - Basser → `column`: coluna de grave no X do jogador travado no aviso, `hw = 34+46*power`, dano 9–16, clarão de 0,24 s; saia para o lado.
+  - Guiter → `lane`: faixa horizontal atravessando a arena na altura do jogador travada no aviso, `hh = 10+16*power`, viva 0,16 s, dano 8–14; suba/desça da faixa.
+  - Synth → `chord`: 2–4 pilares de equalizador em 7 faixas fixas, offsets `[0,+2,-2,+3]` a partir da faixa do jogador (a dele primeiro, vizinhas seguras), atraso em arpejo 0,09 s, `hw = 42+14*power`, dano 7–13; corra para faixa segura.
+  - Piano → `key`: 3–6 teclas caindo em cascata (espaçamento `104+26*power` a partir do X do jogador, com wrap-around), atraso 0,14 s, queda `760+280*power` px/s, dano 7–13; passe pelos vãos.
+  - Vocal → `orb`: 1–3 orbes de vibrato homing lentos (`85+65*power` px/s, vida 4,5 s, dano 9–14), nascem da boca do chefe, perseguem o jogador e **são cortáveis pela espada** (`updatePlayer`).
+- **Telegrafo**: `drawBossHazards` desenha o aviso e o golpe vivo de cada tipo (anel tracejado + setas "pule"; coluna com setas caindo; faixa com chevrons; equalizador subindo; guia vertical + tecla fantasma + marcador no chão; boca brilhando). Os orbes do chefe pulsam a cada onset do próprio canal (anel de batida) e o instrumento que está devendo o golpe ganha halo durante o aviso.
+- Eventos `bossStrike` (efeitos/partículas em `platformRender` e SFX em `main.ts`).
+- **IA de movimento do corpo (`src/core/bossMotion.ts`, `BOSS_MOTION`)**: pura e determinística, roda em `updateBoss` a cada passo (`stepBossMotion(b.motion, dt, { energy, playerX, width })`). Analisa o RMS em dois envelopes — `fast` (τ 0,09 s: ataques/crescendos) e `slow` (τ 0,85 s: tendência) — e o `rise = fast - slow` escolhe o modo como um diretor de cena: `drift` (calmo, `slow < 0,30`: flutua devagar e baixo perto do centro), `glide` (médio: arcos amplos alternando lados/alturas, bojo para cima/baixo, passa perto do jogador e cruza para o lado oposto), `figure8` (energia sustentada `slow >= 0,62` com histerese 0,54: dois laços largos no alto, alterna o sentido e dá um arco de respiro a cada 6,5 s), `sweep` (crescendo `rise >= 0,12`: investida rápida em arco baixo na direção do jogador, recarga 0,85 s) e `dive` (pico `rise >= 0,24`: sobe, **avisa** 0,32 s com coluna-alvo no chão (mira no jogador limitada a `diveReach` 300 px), desce até perto do chão e volta a subir, recarga 1,2 s). Altura base = `baseY + (0,5 - slow) * baseLift`: música forte = mais alto na tela. Limites `yMin 432`..`yMax 580`, margem lateral 68 px. O render (`drawBoss`) desenha o rastro (`trail`), o aviso do mergulho, a sombra que encolhe quando o corpo sobe e um rótulo discreto do modo.
+- O movimento do corpo é só reação à energia — quem dispara ataques é o agendador por batida. Contato fere só perto do corpo (continua valendo inclusive no mergulho).
+- Ajustes em `BOSS_TUNING`, `BOSS_MOTION`, `BOSS_MOVE_KIND` e `beginBossMove` (`src/core/platformSim.ts`, `src/core/bossMotion.ts`). Testes em `tests/platformSim.test.ts` (modo BOSS: movesets guiados pelo canal, batida do próprio canal, música densa sem metralhadora, canal calado, desvio por tipo, transição de fase, espada, energia) e `tests/bossMotion.test.ts` (deriva, arcos, figura-8, investida, mergulho, alvo limitado ao alcance, determinismo, limites/NaN).

@@ -5,11 +5,12 @@ import { currentRoom, type PlatformState } from '../core/platformSim';
 import { CHANNEL_IDS, type ChannelId } from '../core/types';
 import type { SectionLabel } from '../core/types';
 
-const PLAY_HINT = 'A/D mover · W/Espaço pular · Shift investida · mouse mirar e clicar para golpear com a espada · Esc pausar';
+const PLAY_HINT =
+  'A/D ou setas mover · W/Espaço pular · Shift/V/botão direito investida (direção das setas; volta ao tocar o chão) · X espada · C rajada explosiva (barra cheia; projéteis até as laterais) · mouse mirar + clique espada · Esc pausar';
 const SANDBOX_HINT =
-  'MODO TESTE · invulnerável · escolha a classe no painel acima (o áudio isola o canal dela) · A/D mover · Espaço pular · Shift investida · mouse golpeia com a espada · Esc pausar';
+  'MODO TESTE · invulnerável · escolha a classe no painel acima (o áudio isola o canal dela) · A/D mover · Espaço pular · Shift/V/botão direito investida (volta ao tocar o chão) · X espada · C rajada explosiva (barra cheia; projéteis até as laterais) · mouse mirar + clique · Esc pausar';
 const BOSS_HINT =
-  'CHEFE: A MÚSICA · cada instrumento ataca nas batidas do seu canal · A/D mover · Espaço pular (2º no ar; segure para planar) · Shift investida · mouse mirar + clique espada · Esc pausar';
+  'CHEFE: A MÚSICA · cada instrumento tem seu golpe, avisado antes da batida (anel=Drummer: pule · coluna=Basser: saia · faixa=Guiter: suba/desça · equalizador=Synth: faixa segura · teclas=Piano: vãos · orbes=Vocal: corte ou corra) · A/D mover · Espaço pular (2º no ar; segure para planar) · Shift/V/botão direito investida (direção das setas; volta ao tocar o chão) · X espada · C rajada explosiva (barra cheia; projéteis até as laterais) · quicar no chefe reseta investida e pulo duplo · mouse mirar + clique espada · Esc pausar';
 
 const SECTION_LABEL: Record<SectionLabel, string> = {
   respiro: 'RESPIRO',
@@ -35,6 +36,7 @@ export class PlatformHud {
   private track: HTMLElement;
   private hpFill: HTMLElement;
   private hpText: HTMLElement;
+  private chargeFill: HTMLElement;
   private score: HTMLElement;
   private combo: HTMLElement;
   private roomPill: HTMLElement;
@@ -61,6 +63,10 @@ export class PlatformHud {
             <div class="hp-bar"><div id="phud-hp-fill" class="hp-fill"></div></div>
             <span id="phud-hp-text" class="hp-text">100</span>
           </div>
+          <div class="charge-row">
+            <span class="charge-lbl">EXPLOSÃO <kbd>C</kbd></span>
+            <div class="charge-bar"><div id="phud-charge-fill" class="charge-fill"></div></div>
+          </div>
           <div class="score-row"><span class="lbl">PONTOS</span> <b id="phud-score">0</b> <span id="phud-combo" class="combo"></span></div>
         </div>
         <div class="hud-panel hud-right">
@@ -80,6 +86,7 @@ export class PlatformHud {
     this.track = root.querySelector('#phud-track-name') as HTMLElement;
     this.hpFill = root.querySelector('#phud-hp-fill') as HTMLElement;
     this.hpText = root.querySelector('#phud-hp-text') as HTMLElement;
+    this.chargeFill = root.querySelector('#phud-charge-fill') as HTMLElement;
     this.score = root.querySelector('#phud-score') as HTMLElement;
     this.combo = root.querySelector('#phud-combo') as HTMLElement;
     this.roomPill = root.querySelector('#phud-room') as HTMLElement;
@@ -138,7 +145,7 @@ export class PlatformHud {
       this.sigKey = key;
       this.sigLine.style.setProperty('--c', '#ffe6a8');
       const src = this.analysisSource === 'ai' ? 'IA · stems' : 'bandas';
-      this.sigLine.innerHTML = `<span class="sig-star">★</span> <b>A MÚSICA</b> <span class="sig-note">o chefe é a faixa — cada instrumento ataca nas batidas do seu canal · ${src}</span>`;
+      this.sigLine.innerHTML = `<span class="sig-star">★</span> <b>A MÚSICA</b> <span class="sig-note">o chefe é a faixa — cada instrumento tem um golpe, disparado na batida do canal · ${src}</span>`;
       return;
     }
     const sig = signatureOf(state.timeline);
@@ -165,6 +172,9 @@ export class PlatformHud {
     this.hpFill.style.width = `${hpPct.toFixed(1)}%`;
     this.hpFill.classList.toggle('low', !sandbox && hpPct < 30);
     this.hpText.textContent = sandbox ? '∞' : String(Math.max(0, Math.ceil(p.hp)));
+    const chargePct = Math.max(0, Math.min(1, p.charge));
+    this.chargeFill.style.width = `${(chargePct * 100).toFixed(0)}%`;
+    this.chargeFill.classList.toggle('full', chargePct >= 1);
     this.root.classList.toggle('sandbox', sandbox);
     this.root.classList.toggle('boss', !!boss);
     this.score.textContent = state.stats.score.toLocaleString('pt-BR');

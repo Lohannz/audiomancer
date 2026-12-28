@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BOSS_TUNING,
   EMPTY_PLATFORM_INPUT,
+  P_BLAST_COUNT,
+  P_BLAST_FAN_BOTTOM,
+  P_BLAST_FAN_TOP,
+  P_CHARGE_TIME,
+  P_DASH_DIST,
+  P_DASH_SPEED,
+  P_DASH_TIME,
   P_GLIDE_FALL,
   P_PIT_DAMAGE,
   createBossGame,
@@ -100,6 +108,7 @@ function place(state: PlatformState, x: number, y = GROUND_Y): void {
   p.vy = 0;
   p.onGround = y === GROUND_Y;
   p.dashT = 0;
+  p.dashReady = true;
   p.invuln = 0;
 }
 
@@ -176,20 +185,49 @@ describe('platformSim — movimento', () => {
     expect(p.vy).toBeGreaterThan(vyAfter); // segundo salto já foi usado
   });
 
-  it('investida funciona desde o início (habilidade básica), avança mais rápido e respeita recarga', () => {
+  it('investida funciona desde o início, avança uma distância fixa e recarrega ao tocar o chão', () => {
     const state = createPlatformGame(quietTimeline(), { seed: 7 });
+    state.world.rooms[0]!.platforms = [];
     const p = state.player;
     expect(state.abilities.dash).toBe(true); // Shift funciona sem precisar de sigilo
     place(state, 200);
-    run(state, 10, inp({ right: true, dashPressed: true }));
-    // 0.166 s de investida a 820 px/s ≈ 136 px (vs ~40 px andando)
-    expect(p.x - 200).toBeGreaterThan(110);
-    expect(p.dashCd).toBeGreaterThan(0);
-    // recarga: dashPressed de novo logo em seguida não dispara
-    const xAfter = p.x;
-    run(state, 1, inp({ right: true, dashPressed: true }));
-    expect(p.dashT).toBe(0);
-    expect(p.x - xAfter).toBeLessThan(10);
+    // no chão: um Shift dá o avanço rápido de distância fixa (P_DASH_DIST = 190 px em P_DASH_TIME)
+    stepPlatform(state, DT, inp({ right: true, dashPressed: true }), 0);
+    expect(p.dashT).toBeGreaterThan(0);
+    expect(p.vx).toBeCloseTo(P_DASH_SPEED, 0);
+    expect(P_DASH_SPEED * P_DASH_TIME).toBeCloseTo(P_DASH_DIST, 5);
+    let dashDist = p.x - 200;
+    let guard = 0;
+    while (p.dashT > 0 && guard++ < 30) {
+      const x0 = p.x;
+      stepPlatform(state, DT, inp({ right: true }), 0);
+      dashDist += p.x - x0;
+    }
+    expect(dashDist).toBeCloseTo(P_DASH_DIST, 1);
+    // parado no chão, a carga já voltou: um novo Shift dispara outra investida
+    place(state, 200);
+    run(state, 5, inp({}));
+    expect(p.dashReady).toBe(true);
+    stepPlatform(state, DT, inp({ right: true, dashPressed: true }), 0);
+    expect(p.dashT).toBeGreaterThan(0);
+    expect(p.vx).toBeCloseTo(P_DASH_SPEED, 0);
+
+    // no ar: só uma investida; a segunda fica bloqueada até pousar
+    place(state, 200, 250);
+    p.dashReady = true; // como se tivesse acabado de sair do chão
+    p.onGround = false;
+    stepPlatform(state, DT, inp({ right: true, dashPressed: true }), 0);
+    expect(p.dashT).toBeGreaterThan(0);
+    run(state, 12, inp({ right: true }));
+    expect(p.dashReady).toBe(false);
+    const xAir = p.x;
+    stepPlatform(state, DT, inp({ right: true, dashPressed: true }), 0);
+    expect(p.dashT).toBe(0); // sem carga no ar: não dispara
+    expect(p.x - xAir).toBeLessThan(10);
+    // pousa no chão: a carga volta
+    run(state, 90, inp({}));
+    expect(p.onGround).toBe(true);
+    expect(p.dashReady).toBe(true);
   });
 
   it('planar só funciona com o sigilo, caindo e segurando o pulo', () => {
@@ -1224,39 +1262,10 @@ describe('platformSim — modo BOSS (A Música)', () => {
     expect(state.events.some((e) => e.type === 'room')).toBe(false);
   });
 
-  it('cada instrumento ataca nas batidas do próprio canal; canal calado não atira', () => {
-    const tl = beatTimeline(12, 0.5, { drummer: { intensity: 0.8 }, guiter: { intensity: 0.8 } });
-    const state = createBossGame(tl, { seed: 5 });
-    state.player.invuln = 999;
-    let t = 0;
-    let sawDrummer = false;
-    let sawGuiter = false;
-    let others = false;
-    for (let i = 0; i < 240; i++) {
-      t += DT;
-      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
-      for (const b of state.bullets) {
-        if (b.cls === 'drummer') sawDrummer = true;
-        else if (b.cls === 'guiter') sawGuiter = true;
-        else others = true;
-      }
-    }
-    expect(sawDrummer).toBe(true); // ondas rasteiras
-    expect(sawGuiter).toBe(true); // crescentes horizontais
-    expect(others).toBe(false);
-    // música em silêncio: o chefe não atira
-    const quiet = createBossGame(quietTimeline(12), { seed: 5 });
-    quiet.player.invuln = 999;
-    let tt = 0;
-    for (let i = 0; i < 180; i++) {
-      tt += DT;
-      stepPlatform(quiet, DT, EMPTY_PLATFORM_INPUT, tt);
-    }
-    expect(quiet.bullets.length).toBe(0);
-  });
-
   it('espada fere o chefe; zerar a vida derrota o chefe (won + bossDown)', () => {
     const tl = beatTimeline(10, 0.5, { synth: { intensity: 0.7 } });
+    // música calma: o corpo fica em deriva (baixo e devagar), na altura do alcance da espada
+    for (const f of tl.frames) f.energy = 0.15;
     const state = createBossGame(tl, { seed: 5 });
     const b = state.boss!;
     const p = state.player;
@@ -1266,7 +1275,7 @@ describe('platformSim — modo BOSS (A Música)', () => {
     p.invuln = 999;
     let t = 0;
     t += DT;
-    stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t); // o chefe assume a posição do vai-e-vem
+    stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t); // o chefe assume a posição inicial
     p.x = b.x;
     p.y = GROUND_Y;
     p.vx = 0;
@@ -1276,6 +1285,12 @@ describe('platformSim — modo BOSS (A Música)', () => {
     let hits = 0;
     for (let i = 0; i < 60 && state.status === 'playing'; i++) {
       t += DT;
+      // acompanha o corpo do chefe (que se move pela IA do RMS) para ficar no alcance da espada
+      p.x = b.x;
+      p.y = GROUND_Y;
+      p.vx = 0;
+      p.vy = 0;
+      p.onGround = true;
       stepPlatform(state, DT, inp({ shoot: true, aimX: b.x, aimY: b.y - 40 }), t);
       for (const ev of state.events) {
         if (ev.type === 'bossHit') hits++;
@@ -1307,70 +1322,618 @@ describe('platformSim — modo BOSS (A Música)', () => {
     expect(state.status).toBe('dead');
     expect(state.stats.damageTaken).toBeGreaterThan(0);
   });
+});
 
-  it('fases = seções da música: trocar de seção dá transição (invulnerável, limpa tiros) e depois volta a atacar', () => {
+describe('platformSim — modo BOSS: movesets do chefe guiados pelo canal', () => {
+  interface Strike {
+    cls: ChannelId;
+    kind: string;
+    t: number;
+  }
+  const collect = (state: PlatformState, t: number, out: Strike[]): void => {
+    for (const ev of state.events) {
+      if (ev.type === 'bossStrike') out.push({ cls: ev.cls, kind: ev.kind, t });
+      else if (ev.type === 'slam' && ev.cls === 'drummer' && ev.radius !== 150) out.push({ cls: 'drummer', kind: 'shock', t });
+    }
+  };
+  const bossState = (tl: Timeline): PlatformState => createBossGame(tl, { seed: 5 });
+
+  it('sem enxurrada: cada instrumento tem UM golpe próprio, disparado numa batida do canal; canal calado não ataca', () => {
+    const tl = beatTimeline(12, 0.5, { drummer: { intensity: 0.8 }, guiter: { intensity: 0.8 } });
+    const state = bossState(tl);
+    state.player.invuln = 999;
+    const strikes: Strike[] = [];
+    let t = 0;
+    for (let i = 0; i < 360; i++) {
+      // 6 s
+      t += DT;
+      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+      collect(state, t, strikes);
+    }
+    // o chefe não atira projéteis: os golpes são anel no chão, faixa, coluna, teclas e orbes
+    expect(state.bullets.length).toBe(0);
+    const kinds = new Set(strikes.map((s) => `${s.cls}:${s.kind}`));
+    expect(kinds.has('drummer:shock')).toBe(true); // anel de choque rasteiro
+    expect(kinds.has('guiter:lane')).toBe(true); // faixa de corte horizontal
+    // ninguém mais ataca (os canais deles estão calados)
+    expect(strikes.every((s) => s.cls === 'drummer' || s.cls === 'guiter')).toBe(true);
+    expect(strikes.length).toBeGreaterThanOrEqual(2);
+    // todo golpe dispara numa batida do canal (0,5 s; 1,0 s; 1,5 s; ...)
+    for (const s of strikes) {
+      const nearest = Math.round(s.t * 2) / 2;
+      expect(Math.abs(s.t - nearest)).toBeLessThan(0.03);
+    }
+    // e o golpe é avisado antes: o aviso (hazard) já está na arena antes da batida disparar
+    {
+      const s = bossState(tl);
+      s.player.invuln = 999;
+      let t = 0;
+      let warnedBefore = 0;
+      let struck = 0;
+      for (let i = 0; i < 120; i++) {
+        t += DT;
+        stepPlatform(s, DT, EMPTY_PLATFORM_INPUT, t);
+        if (s.bossHazards.length > 0) warnedBefore++;
+        for (const ev of s.events) if (ev.type === 'bossStrike' || (ev.type === 'slam' && ev.radius !== 150)) struck++;
+      }
+      expect(struck).toBeGreaterThan(0);
+      expect(warnedBefore).toBeGreaterThan(0);
+    }
+    // música em silêncio: nenhum golpe, nenhum aviso
+    const quiet = bossState(quietTimeline(12));
+    quiet.player.invuln = 999;
+    const none: Strike[] = [];
+    let tt = 0;
+    for (let i = 0; i < 360; i++) {
+      tt += DT;
+      stepPlatform(quiet, DT, EMPTY_PLATFORM_INPUT, tt);
+      collect(quiet, tt, none);
+    }
+    expect(none.length).toBe(0);
+    expect(quiet.bossHazards.length).toBe(0);
+    expect(quiet.shocks.length).toBe(0);
+    expect(quiet.bullets.length).toBe(0);
+  });
+
+  it('a força e a frequência seguem o canal: alto = mais forte e mais vezes; calmo = fraco e raro', () => {
+    const run = (intensity: number) => {
+      const state = bossState(beatTimeline(16, 0.5, { basser: { intensity } }));
+      state.player.invuln = 999;
+      const strikes: Strike[] = [];
+      const seen: Array<{ hw: number; damage: number; power: number; delay: number }> = [];
+      const tracked = new Set<object>();
+      let t = 0;
+      for (let i = 0; i < 16 * 60; i++) {
+        t += DT;
+        stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+        collect(state, t, strikes);
+        for (const h of state.bossHazards) {
+          if (h.kind !== 'column' || tracked.has(h)) continue;
+          tracked.add(h);
+          seen.push({ hw: h.hw, damage: h.damage, power: h.power, delay: h.delay });
+        }
+      }
+      return { strikes, first: seen[0]! };
+    };
+    const medGap = (xs: Strike[]): number => {
+      const g = xs
+        .slice(1)
+        .map((s, i) => s.t - xs[i]!.t)
+        .sort((a, b) => a - b);
+      return g[Math.floor(g.length / 2)] ?? 0;
+    };
+    const loud = run(0.95);
+    const soft = run(0.15);
+    expect(loud.strikes.length).toBeGreaterThanOrEqual(5);
+    expect(loud.strikes.length).toBeGreaterThanOrEqual(soft.strikes.length + 2);
+    // os dois marcam o primeiro golpe já na primeira batida do canal (0,5 s); a diferença é o ritmo:
+    // no volume alto o basser ataca a cada 2 batidas (1,0 s); no baixo, a cada 3 (1,5 s)
+    expect(loud.strikes[0]!.t).toBeCloseTo(0.5, 2);
+    expect(soft.strikes[0]!.t).toBeCloseTo(0.5, 2);
+    expect(medGap(loud.strikes)).toBeLessThan(medGap(soft.strikes) - 0.2);
+    // coluna do Basser: mais larga e mais danosa quando o baixo está alto
+    expect(loud.first.hw).toBeGreaterThan(soft.first.hw);
+    expect(loud.first.damage).toBeGreaterThan(soft.first.damage);
+    expect(loud.first.power).toBeGreaterThan(soft.first.power);
+    // um golpe por vez: mesmo no máximo o chefe não vira metralhadora (pula batidas entre golpes)
+    expect(loud.strikes.length).toBeLessThanOrEqual(17);
+    for (let i = 1; i < loud.strikes.length; i++) {
+      expect(loud.strikes[i]!.t - loud.strikes[i - 1]!.t).toBeGreaterThanOrEqual(0.9);
+    }
+  });
+
+  it('cada instrumento só ataca nas batidas do PRÓPRIO canal (e volta a atacar em batidas próprias depois de pular)', () => {
+    // Drummer bate a cada 0,5 s (0,5; 1,0; 1,5…); Guiter bate 7 frames (0,233 s) depois de cada batida do Drummer
+    const tl = beatTimeline(12, 0.5, { drummer: { intensity: 0.9 }, guiter: { intensity: 0.9 } });
+    const shifted: number[] = [];
+    for (let i = 0; i < tl.frames.length; i++) if (tl.frames[i]!.onset.drummer > 0.24) shifted.push(i);
+    for (const f of tl.frames) f.onset.guiter = 0;
+    for (const i of shifted) if (i + 7 < tl.frames.length) tl.frames[i + 7]!.onset.guiter = 0.8;
+    const state = bossState(tl);
+    state.player.invuln = 999;
+    const strikes: Strike[] = [];
+    let t = 0;
+    for (let i = 0; i < 12 * 60; i++) {
+      t += DT;
+      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+      collect(state, t, strikes);
+    }
+    const drum = strikes.filter((s) => s.cls === 'drummer');
+    const guit = strikes.filter((s) => s.cls === 'guiter');
+    expect(drum.length).toBeGreaterThanOrEqual(3);
+    expect(guit.length).toBeGreaterThanOrEqual(3);
+    // o Drummer só solta o anel em múltiplos de 0,5 s
+    for (const s of drum) expect(Math.abs(s.t - Math.round(s.t * 2) / 2)).toBeLessThan(0.03);
+    // o Guiter só solta a faixa nas batidas DELE (deslocadas 7/30 s), nunca nas batidas do Drummer
+    for (const s of guit) {
+      const off = ((s.t - 7 / 30) * 2) % 1;
+      expect(Math.min(Math.abs(off), Math.abs(off - 1), Math.abs(off + 1))).toBeLessThan(0.08);
+    }
+    // um golpe por vez: dois instrumentos nunca disparam no mesmo instante
+    for (let i = 1; i < strikes.length; i++) {
+      expect(strikes[i]!.t - strikes[i - 1]!.t).toBeGreaterThan(0.1);
+    }
+    // o Drummer forte (0,9) ataca a cada 2 batidas dele (compasso de 1 s), não em toda batida
+    for (let i = 1; i < drum.length; i++) expect(drum[i]!.t - drum[i - 1]!.t).toBeGreaterThanOrEqual(0.95);
+  });
+
+  it('música densa (6 canais batendo rápido): os golpes não viram metralhadora, todos caem nas batidas do próprio canal', () => {
+    // 6 canais, cada um batendo a cada 1/3 s, defasados 1 frame (1/30 s): ~18 batidas por segundo no total
+    const tl = beatTimeline(12, 0.5, {});
+    for (const f of tl.frames) {
+      for (const c of CHANNEL_IDS) {
+        f.active[c] = true;
+        f.intensity[c] = 0.85;
+        f.onset[c] = 0;
+      }
+    }
+    const period = 10; // 10 frames a 30 fps = 1/3 s
+    const offsets: Record<ChannelId, number> = { drummer: 0, basser: 1, guiter: 2, synth: 3, vox: 4, piano: 5 };
+    for (const c of CHANNEL_IDS) {
+      for (let i = offsets[c]!; i < tl.frames.length; i += period) {
+        if (i / tl.fps > 0.4) tl.frames[i]!.onset[c] = 0.85; // depois do primeiro aviso possível
+      }
+    }
+    const state = bossState(tl);
+    state.player.invuln = 999;
+    // um "golpe" = um act novo do chefe; a batida é o instante em que o aviso dispara (agora + windup)
+    const moves: Array<{ cls: ChannelId; beat: number }> = [];
+    let lastAct: object | null = null;
+    let t = 0;
+    for (let i = 0; i < 12 * 60; i++) {
+      t += DT;
+      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+      const act = state.boss!.act;
+      if (act && act !== lastAct) moves.push({ cls: act.cls, beat: t + act.windup });
+      lastAct = act;
+    }
+    expect(moves.length).toBeGreaterThanOrEqual(10);
+    // teto de densidade: um golpe por vez, com recuperação + aviso mínimo → no máximo ~2/s
+    expect(moves.length).toBeLessThanOrEqual(24);
+    for (let i = 1; i < moves.length; i++) {
+      expect(moves[i]!.beat - moves[i - 1]!.beat).toBeGreaterThanOrEqual(BOSS_TUNING.minLead + 0.1);
+    }
+    // cada golpe cai numa batida do PRÓPRIO canal (i/30 com i ≡ offset (mod 10))
+    for (const s of moves) {
+      const fi = Math.round(s.beat * 30);
+      expect(Math.abs(s.beat - fi / 30)).toBeLessThan(0.03);
+      expect(((fi - offsets[s.cls]) % period + period) % period).toBe(0);
+    }
+    // e o chefe não fica só num instrumento: todos os canais ativos participam
+    for (const c of CHANNEL_IDS) {
+      expect(moves.some((s) => s.cls === c)).toBe(true);
+    }
+  });
+
+  it('canal calado não ataca nem com um transiente solto (onset sem o canal estar tocando)', () => {
+    const tl = beatTimeline(8, 0.5, {});
+    for (let i = 0; i < tl.frames.length; i++) {
+      if (i > 0 && i % 15 === 0) tl.frames[i]!.onset.synth = 0.9; // picos de onset, mas active=false e intensity=0
+    }
+    const state = bossState(tl);
+    state.player.invuln = 999;
+    const strikes: Strike[] = [];
+    let t = 0;
+    for (let i = 0; i < 8 * 60; i++) {
+      t += DT;
+      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+      collect(state, t, strikes);
+    }
+    expect(strikes.length).toBe(0);
+    expect(state.bossHazards.length).toBe(0);
+    expect(state.boss!.act).toBeNull();
+  });
+
+  it('o acento da batida entra na força: mesma intensidade, acento forte = golpe maior e mais danoso', () => {
+    const build = (onset: number): Timeline => {
+      const tl = beatTimeline(10, 0.5, { drummer: { intensity: 0.5 } });
+      for (const f of tl.frames) if (f.onset.drummer > 0.24) f.onset.drummer = onset;
+      return tl;
+    };
+    const firstShock = (onset: number) => {
+      const state = bossState(build(onset));
+      state.player.invuln = 999;
+      let t = 0;
+      for (let i = 0; i < 10 * 60; i++) {
+        t += DT;
+        stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+        const h = state.bossHazards.find((z) => z.kind === 'shock');
+        if (h) return { hw: h.hw, damage: h.damage, power: h.power, delay: h.delay, delay0: h.delay0 };
+      }
+      throw new Error('sem golpe do Drummer');
+    };
+    const weak = firstShock(0.3);
+    const strong = firstShock(0.95);
+    expect(strong.power).toBeGreaterThan(weak.power);
+    expect(strong.damage).toBeGreaterThan(weak.damage);
+    expect(strong.hw).toBeGreaterThan(weak.hw);
+    // o aviso é marcado com antecedência mínima para dar tempo de ler e reagir
+    expect(weak.delay).toBeGreaterThanOrEqual(0.43);
+  });
+
+  it('Basser: a coluna de grave trava no seu X — quem fica leva o golpe, quem sai para o lado escapa', () => {
+    const tl = beatTimeline(10, 0.5, { basser: { intensity: 0.9 } });
+    const make = (): PlatformState => {
+      const s = bossState(tl);
+      const p = s.player;
+      p.x = 640;
+      p.y = GROUND_Y;
+      p.safeX = 640;
+      p.safeY = GROUND_Y;
+      p.invuln = 0;
+      return s;
+    };
+    // fica parado
+    const stay = make();
+    let t = 0;
+    let guard = 0;
+    while (stay.stats.damageTaken === 0 && guard++ < 300) {
+      t += DT;
+      stepPlatform(stay, DT, EMPTY_PLATFORM_INPUT, t);
+    }
+    expect(stay.stats.damageTaken).toBeGreaterThan(0);
+
+    // sai para o lado assim que a coluna é marcada
+    const dodge = make();
+    let tt = 0;
+    let target: (typeof dodge.bossHazards)[number] | null = null;
+    let moved = false;
+    let broke = false;
+    for (let i = 0; i < 300; i++) {
+      tt += DT;
+      if (target === null) {
+        const col = dodge.bossHazards.find((h) => h.kind === 'column');
+        if (col) {
+          target = col;
+          expect(col.x).toBeCloseTo(640, 3); // a coluna é marcada no X de quem estava lá
+        }
+      }
+      const active = target !== null && dodge.bossHazards.includes(target);
+      const input = active ? inp({ right: true }) : EMPTY_PLATFORM_INPUT;
+      if (active) moved = true;
+      stepPlatform(dodge, DT, input, tt);
+      if (target !== null && !dodge.bossHazards.includes(target)) {
+        broke = true;
+        break;
+      }
+    }
+    expect(moved).toBe(true);
+    expect(broke).toBe(true);
+    expect(dodge.stats.damageTaken).toBe(0);
+    expect(dodge.player.x).toBeGreaterThan(700);
+  });
+
+  it('Drummer: o anel de choque acerta quem está no chão e não quem está na plataforma', () => {
+    const tl = beatTimeline(10, 0.5, { drummer: { intensity: 0.9 } });
+    const ground = bossState(tl);
+    {
+      const p = ground.player;
+      p.x = 640;
+      p.y = GROUND_Y;
+      p.safeX = 640;
+      p.safeY = GROUND_Y;
+      p.invuln = 0;
+    }
+    let t = 0;
+    let guard = 0;
+    while (ground.stats.damageTaken === 0 && guard++ < 360) {
+      t += DT;
+      stepPlatform(ground, DT, EMPTY_PLATFORM_INPUT, t);
+    }
+    expect(ground.stats.damageTaken).toBeGreaterThan(0);
+
+    const plat = bossState(tl);
+    {
+      const p = plat.player;
+      p.x = 245;
+      p.y = 470;
+      p.vx = 0;
+      p.vy = 0;
+      p.onGround = true;
+      p.airJumps = 1;
+      p.safeX = 245;
+      p.safeY = 470;
+      p.invuln = 0;
+    }
+    let tt = 0;
+    let sawShock = false;
+    for (let i = 0; i < 360; i++) {
+      tt += DT;
+      stepPlatform(plat, DT, EMPTY_PLATFORM_INPUT, tt);
+      if (plat.shocks.length > 0) sawShock = true;
+      if (sawShock && plat.shocks.length === 0) break;
+    }
+    expect(sawShock).toBe(true);
+    expect(plat.stats.damageTaken).toBe(0);
+    expect(plat.player.y).toBeLessThan(500); // continua em cima da plataforma
+  });
+
+  it('Guiter: a faixa de corte trava na sua altura — parado leva o corte, pular a tempo tira da faixa', () => {
+    const tl = beatTimeline(10, 0.5, { guiter: { intensity: 0.9 } });
+    const make = (x = 640): PlatformState => {
+      const s = bossState(tl);
+      const p = s.player;
+      p.x = x;
+      p.y = GROUND_Y;
+      p.safeX = x;
+      p.safeY = GROUND_Y;
+      p.invuln = 0;
+      return s;
+    };
+    const stay = make();
+    let t = 0;
+    for (let i = 0; i < 300 && stay.stats.damageTaken === 0; i++) {
+      t += DT;
+      stepPlatform(stay, DT, EMPTY_PLATFORM_INPUT, t);
+    }
+    expect(stay.stats.damageTaken).toBeGreaterThan(0);
+
+    // longe do corpo do chefe: o teste isola a faixa do Guiter (o chefe planar passeia pelo centro)
+    const dodge = make(200);
+    let tt = 0;
+    let target: (typeof dodge.bossHazards)[number] | null = null;
+    let jumped = false;
+    for (let i = 0; i < 240; i++) {
+      tt += DT;
+      if (target === null) {
+        const lane = dodge.bossHazards.find((h) => h.kind === 'lane');
+        if (lane) {
+          target = lane;
+          expect(lane.y).toBeGreaterThan(GROUND_Y - 60); // faixa marcada na altura do jogador
+        }
+      }
+      let input = EMPTY_PLATFORM_INPUT;
+      if (target !== null) {
+        if (!dodge.bossHazards.includes(target)) break;
+        if (!target.live && target.delay <= 0.2) {
+          input = inp({ jumpPressed: !jumped, jumpHeld: true });
+          jumped = true;
+        } else if (jumped) {
+          input = inp({ jumpHeld: true });
+        }
+      }
+      stepPlatform(dodge, DT, input, tt);
+    }
+    expect(jumped).toBe(true);
+    expect(dodge.stats.damageTaken).toBe(0);
+  });
+
+  it('Synth: acorde em arpejo marca a sua faixa e mais algumas, sempre sobrando faixa segura; correr para o lado escapa', () => {
+    const tl = beatTimeline(10, 0.5, { synth: { intensity: 0.85 } });
+    const make = (): PlatformState => {
+      const s = bossState(tl);
+      const p = s.player;
+      p.x = 640;
+      p.y = GROUND_Y;
+      p.safeX = 640;
+      p.safeY = GROUND_Y;
+      p.invuln = 0;
+      return s;
+    };
+    // parado no centro: a primeira coluna do acorde é a faixa dele (640 = centro da faixa 3 de 7)
+    const stay = make();
+    let t = 0;
+    let batch: number[] | null = null;
+    for (let i = 0; i < 300 && stay.stats.damageTaken === 0; i++) {
+      t += DT;
+      stepPlatform(stay, DT, EMPTY_PLATFORM_INPUT, t);
+      if (!batch) {
+        const ch = stay.bossHazards.filter((h) => h.kind === 'chord');
+        if (ch.length > 0) batch = ch.map((h) => h.x);
+      }
+    }
+    expect(batch).not.toBeNull();
+    const xs = batch!;
+    expect(xs.length).toBeGreaterThanOrEqual(2);
+    expect(xs.length).toBeLessThanOrEqual(4);
+    expect(new Set(xs).size).toBe(xs.length); // colunas distintas
+    expect(xs.some((x) => Math.abs(x - 640) < 1)).toBe(true); // a sua faixa é a primeira
+    expect(xs.filter((x) => Math.abs(x - 640) < 1)).toHaveLength(1);
+    // nunca cobre a arena toda: sobra faixa segura
+    expect(xs.length).toBeLessThan(7);
+    for (const x of xs) expect(x).toBeGreaterThan(60);
+    for (const x of xs) expect(x).toBeLessThan(1220);
+    expect(stay.stats.damageTaken).toBeGreaterThan(0);
+
+    // sai da faixa central para a faixa vizinha (a 2) assim que o acorde é marcado e para lá:
+    // a faixa vizinha não é atingida (a -2 é, então não adianta atravessar correndo até ela)
+    const dodge = make();
+    let tt = 0;
+    let saw = false;
+    let guard = 0;
+    let first: Set<object> | null = null;
+    while (guard++ < 260) {
+      tt += DT;
+      if (first === null) {
+        const ch = dodge.bossHazards.filter((h) => h.kind === 'chord');
+        if (ch.length > 0) {
+          first = new Set(ch);
+          saw = true;
+        }
+      }
+      const input = saw && dodge.player.x > 505 ? inp({ left: true }) : EMPTY_PLATFORM_INPUT;
+      stepPlatform(dodge, DT, input, tt);
+      if (first !== null && !dodge.bossHazards.some((h) => first!.has(h))) break;
+    }
+    expect(saw).toBe(true);
+    expect(dodge.stats.damageTaken).toBe(0);
+    expect(dodge.player.x).toBeLessThan(560);
+    expect(dodge.player.x).toBeGreaterThan(420);
+  });
+
+  it('Piano: teclas caem em cascata — parado embaixo leva a tecla; desviar para o vão entre duas teclas escapa', () => {
+    const tl = beatTimeline(12, 0.5, { piano: { intensity: 0.85 } });
+    const make = (): PlatformState => {
+      const s = bossState(tl);
+      const p = s.player;
+      p.x = 640;
+      p.y = GROUND_Y;
+      p.safeX = 640;
+      p.safeY = GROUND_Y;
+      p.invuln = 0;
+      return s;
+    };
+    const stay = make();
+    let t = 0;
+    let nKeys = 0;
+    for (let i = 0; i < 360 && stay.stats.damageTaken === 0; i++) {
+      t += DT;
+      stepPlatform(stay, DT, EMPTY_PLATFORM_INPUT, t);
+      nKeys = Math.max(nKeys, stay.bossHazards.filter((h) => h.kind === 'key').length);
+    }
+    expect(nKeys).toBeGreaterThanOrEqual(3);
+    expect(nKeys).toBeLessThanOrEqual(6);
+    expect(stay.stats.damageTaken).toBeGreaterThan(0);
+
+    // anda um pouco para a direita: cai no vão entre a tecla do centro e a da direita
+    const dodge = make();
+    let tt = 0;
+    let saw = false;
+    let moved = 0;
+    let guard = 0;
+    let first: Set<object> | null = null;
+    while (guard++ < 360) {
+      tt += DT;
+      if (first === null) {
+        const keys = dodge.bossHazards.filter((h) => h.kind === 'key');
+        if (keys.length > 0) {
+          first = new Set(keys);
+          saw = true;
+        }
+      }
+      const input = saw && moved < 12 ? inp({ right: true }) : EMPTY_PLATFORM_INPUT;
+      if (input.right) moved++;
+      stepPlatform(dodge, DT, input, tt);
+      if (first !== null && !dodge.bossHazards.some((h) => first!.has(h))) break;
+    }
+    expect(saw).toBe(true);
+    expect(dodge.stats.damageTaken).toBe(0);
+    expect(dodge.player.x).toBeGreaterThan(690);
+    expect(dodge.player.x).toBeLessThan(712);
+  });
+
+  it('Vocal: orbes de vibrato perseguem o jogador (dano) e a espada corta os orbes antes de encostarem', () => {
+    const tl = beatTimeline(10, 0.5, { vox: { intensity: 0.85 } });
+    const stay = bossState(tl);
+    {
+      const p = stay.player;
+      p.x = 640;
+      p.y = GROUND_Y;
+      p.safeX = 640;
+      p.safeY = GROUND_Y;
+      p.invuln = 0;
+    }
+    let t = 0;
+    let maxOrbs = 0;
+    for (let i = 0; i < 420 && stay.stats.damageTaken === 0; i++) {
+      t += DT;
+      stepPlatform(stay, DT, EMPTY_PLATFORM_INPUT, t);
+      maxOrbs = Math.max(maxOrbs, stay.bossHazards.filter((h) => h.kind === 'orb').length);
+    }
+    expect(maxOrbs).toBeGreaterThanOrEqual(1);
+    // cada golpe traz 1..3 orbes; num trecho só de voz eles se acumulam até o teto de orbes vivos
+    expect(maxOrbs).toBeLessThanOrEqual(BOSS_TUNING.orbCap);
+    expect(stay.stats.damageTaken).toBeGreaterThan(0);
+
+    // espada: quando um orbe chega perto, corta antes de encostar
+    const cut = bossState(tl);
+    {
+      const p = cut.player;
+      p.x = 640;
+      p.y = GROUND_Y;
+      p.safeX = 640;
+      p.safeY = GROUND_Y;
+      p.invuln = 0;
+    }
+    let tt = 0;
+    let cutSeen = false;
+    let guard = 0;
+    while (guard++ < 420) {
+      tt += DT;
+      const orb = cut.bossHazards.find((h) => h.kind === 'orb' && h.live);
+      if (orb && Math.hypot(orb.x - cut.player.x, orb.y - (cut.player.y - 21)) <= 80) {
+        stepPlatform(cut, DT, inp({ shoot: true, aimX: orb.x, aimY: orb.y }), tt);
+        if (cut.events.some((ev) => ev.type === 'hit' && ev.cls === 'vox')) {
+          cutSeen = true;
+          break;
+        }
+      } else {
+        stepPlatform(cut, DT, EMPTY_PLATFORM_INPUT, tt);
+      }
+    }
+    expect(cutSeen).toBe(true);
+    expect(cut.stats.damageTaken).toBe(0);
+  });
+
+  it('fases = seções da música: trocar de seção durante um aviso dá transição (invuln, limpa avisos/golpes) e depois volta a atacar', () => {
     const tl = beatTimeline(12, 0.5, { drummer: { intensity: 0.8 } });
     const mix = { drummer: 0.3, basser: 0.14, guiter: 0.14, synth: 0.14, vox: 0.14, piano: 0.14 };
     tl.sections = [
-      { start: 0, end: 2, label: 'respiro', energy: 0.3, mix },
-      { start: 2, end: 12, label: 'climax', energy: 0.95, mix },
+      { start: 0, end: 2.3, label: 'respiro', energy: 0.3, mix },
+      { start: 2.3, end: 12, label: 'climax', energy: 0.95, mix },
     ];
-    const state = createBossGame(tl, { seed: 5 });
+    const state = bossState(tl);
     state.player.invuln = 999;
     const b = state.boss!;
     let t = 0;
-    for (let i = 0; i < 90; i++) {
+    let sawWarning = false;
+    for (let i = 0; i < 134; i++) {
+      // até ~2,23 s: o aviso do primeiro golpe já está na arena (dispara na batida de 2,5 s)
       t += DT;
       stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+      if (state.bossHazards.length > 0) sawWarning = true;
     }
     expect(b.phaseIndex).toBe(0);
-    expect(state.bullets.length).toBeGreaterThan(0);
-    let sawTransition = false;
-    for (let i = 0; i < 60; i++) {
-      t += DT;
-      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
-      if (b.invuln > 0 && state.bullets.length === 0) sawTransition = true;
-    }
-    expect(b.phaseIndex).toBe(1);
-    expect(sawTransition).toBe(true);
-    for (let i = 0; i < 90; i++) {
-      t += DT;
-      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
-    }
-    expect(state.bullets.length).toBeGreaterThan(0);
-  });
-});
+    expect(sawWarning).toBe(true); // já avisou o primeiro golpe na fase 0
+    expect(b.act).not.toBeNull(); // e há um golpe sendo avisado
+    expect(state.bossHazards.length).toBeGreaterThan(0);
 
-describe('platformSim — modo BOSS: ataques guiados pelo sinal de cada canal', () => {
-  it('cada batida do canal vira UM ataque (sem cooldown) e a força segue o alto/baixo do canal', () => {
-    const tl = beatTimeline(6, 0.5, { synth: { intensity: 0.9 } });
-    // alterna as batidas: k ímpar = canal ALTO (0.95), k par = canal BAIXO (0.08)
-    let k = 0;
-    for (const f of tl.frames) {
-      if (f.onset.synth > 0.24) {
-        k++;
-        f.intensity.synth = k % 2 === 1 ? 0.95 : 0.08;
-      }
-    }
-    const state = createBossGame(tl, { seed: 5 });
-    state.player.invuln = 999;
-    const shots: Array<{ count: number; speed: number }> = [];
-    let t = 0;
-    for (let i = 0; i < 330; i++) {
+    // cruza a seção (2,3 s) com o aviso em andamento
+    let transition = false;
+    for (let i = 0; i < 30; i++) {
       t += DT;
       stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
-      if (state.events.some((ev) => ev.type === 'enemyShoot' && ev.cls === 'synth')) {
-        const fresh = state.bullets.filter((b) => b.cls === 'synth' && b.life > 4.9);
-        shots.push({ count: fresh.length, speed: fresh.length ? Math.hypot(fresh[0]!.vx, fresh[0]!.vy) : 0 });
+      if (b.phaseIndex === 1 && b.invuln > 0) {
+        transition = true;
+        expect(state.bossHazards.length).toBe(0);
+        expect(b.act).toBeNull();
+        expect(state.bullets.length).toBe(0);
+        expect(state.shocks.length).toBe(0);
       }
     }
-    // batidas a cada 0,5 s em 5,5 s = 11 batidas → ~11 ataques (nenhuma batida pulada por cooldown)
-    expect(shots.length).toBeGreaterThanOrEqual(10);
-    // batida ALTA solta mais notas e mais rápidas que a batida BAIXA
-    expect(shots[0]!.count).toBeGreaterThan(shots[1]!.count);
-    expect(shots[0]!.speed).toBeGreaterThan(shots[1]!.speed);
-    expect(shots[0]!.count).toBe(4); // 1 + round(0.95 * 3)
-    expect(shots[1]!.count).toBe(1); // 1 + round(0.08 * 3)
+    expect(transition).toBe(true);
+    expect(b.phaseIndex).toBe(1);
+
+    // depois da transição (0,9 s) o chefe volta a atacar (nova batida + novo aviso/golpe)
+    let after = 0;
+    for (let i = 0; i < 240; i++) {
+      // +4 s
+      t += DT;
+      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+      for (const ev of state.events) if ((ev.type === 'slam' && ev.cls === 'drummer') || ev.type === 'bossStrike') after++;
+    }
+    expect(after).toBeGreaterThan(0);
+    expect(b.invuln).toBe(0);
   });
 
   it('o corpo do chefe segue a energia da música: alto = mais alto e agitado, baixo = mais baixo e lento', () => {
@@ -1385,17 +1948,242 @@ describe('platformSim — modo BOSS: ataques guiados pelo sinal de cada canal', 
     let t = 0;
     const qXs: number[] = [];
     const lXs: number[] = [];
-    for (let i = 0; i < 60; i++) {
+    const qYs: number[] = [];
+    const lYs: number[] = [];
+    for (let i = 0; i < 180; i++) {
       t += DT;
       stepPlatform(quiet, DT, EMPTY_PLATFORM_INPUT, t);
       stepPlatform(loud, DT, EMPTY_PLATFORM_INPUT, t);
-      if (i > 20) {
+      if (i > 30) {
         qXs.push(quiet.boss!.x);
         lXs.push(loud.boss!.x);
+        qYs.push(quiet.boss!.y);
+        lYs.push(loud.boss!.y);
       }
     }
     const spread = (xs: number[]) => Math.max(...xs) - Math.min(...xs);
-    expect(loud.boss!.y).toBeLessThan(quiet.boss!.y);
+    const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
     expect(spread(lXs)).toBeGreaterThan(spread(qXs));
+    // música alta fica mais alta na tela (y menor, pois y cresce para baixo) e se move mais
+    expect(avg(lYs)).toBeLessThan(avg(qYs));
+    expect(spread(lYs)).toBeGreaterThan(spread(qYs));
+  });
+});
+
+describe('platformSim — poderes do jogador (dash direcional, quique no chefe, explosão e ataque X)', () => {
+  it('Shift investe na direção das setas apertadas: cima, baixo, diagonal e, sem direcional, para onde olha', () => {
+    // sala sem plataformas: isola o deslocamento do dash em cada eixo
+    const openRoom = (s: PlatformState): PlatformState => {
+      const room = s.world.rooms[0]!;
+      room.platforms = [];
+      room.solids = [];
+      return s;
+    };
+    // cima
+    const up = openRoom(createPlatformGame(quietTimeline(), { seed: 7 }));
+    place(up, 300);
+    stepPlatform(up, DT, inp({ jumpPressed: true, jumpHeld: true }), 0);
+    run(up, 6, inp({ jumpHeld: true }));
+    const y0 = up.player.y;
+    stepPlatform(up, DT, inp({ up: true, dashPressed: true }), 0);
+    expect(up.player.vy).toBeLessThan(-700);
+    run(up, 4, inp({ up: true }));
+    expect(up.player.y).toBeLessThan(y0 - 60);
+
+    // baixo (no ar)
+    const down = openRoom(createPlatformGame(quietTimeline(), { seed: 7 }));
+    place(down, 300, 300);
+    stepPlatform(down, DT, inp({ down: true, dashPressed: true }), 0);
+    expect(down.player.vy).toBeGreaterThan(700);
+    run(down, 4, inp({ down: true }));
+    expect(down.player.y).toBeGreaterThan(300 + 60);
+
+    // diagonal (direita + cima): vetor unitário, anda nos dois eixos
+    const diag = openRoom(createPlatformGame(quietTimeline(), { seed: 7 }));
+    place(diag, 300, 300);
+    stepPlatform(diag, DT, inp({ right: true, up: true, dashPressed: true }), 0);
+    expect(diag.player.vx).toBeGreaterThan(500);
+    expect(diag.player.vy).toBeLessThan(-500);
+    expect(Math.hypot(diag.player.vx, diag.player.vy)).toBeCloseTo(P_DASH_SPEED, 0);
+
+    // sem direcional: para onde está olhando (facing = esquerda)
+    const facing = createPlatformGame(quietTimeline(), { seed: 7 });
+    place(facing, 300);
+    run(facing, 2, inp({ left: true }));
+    expect(facing.player.facing).toBe(-1);
+    stepPlatform(facing, DT, inp({ dashPressed: true }), 0);
+    expect(facing.player.vx).toBeLessThan(-700);
+    expect(facing.player.dashDirX).toBeCloseTo(-1, 6);
+    expect(facing.player.dashDirY).toBe(0);
+  });
+
+  it('quicar no chefe (caindo por cima) dá impulso e reseta a investida e o salto duplo', () => {
+    const tl = beatTimeline(10, 0.5, { drummer: { intensity: 0.5 } });
+    for (const f of tl.frames) f.energy = 0.1; // calmo: o corpo deriva devagar
+    const state = createBossGame(tl, { seed: 5 });
+    stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, 0.01); // o chefe assume a posição da IA
+    const b = state.boss!;
+    const p = state.player;
+    p.x = b.x;
+    p.y = b.y - b.radius * 0.9;
+    p.vx = 0;
+    p.vy = 220;
+    p.onGround = false;
+    p.invuln = 0;
+    p.dashT = 0;
+    p.dashReady = false;
+    p.airJumps = 0;
+    const hp0 = state.stats.damageTaken;
+    stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, 0.01 + DT);
+    expect(state.events.some((e) => e.type === 'stomp')).toBe(true);
+    expect(p.vy).toBeLessThan(-600);
+    expect(p.dashReady).toBe(true);
+    expect(p.airJumps).toBe(1);
+    expect(state.stats.damageTaken).toBe(hp0); // o quique não fere
+    // com a investida resetada, Shift dispara na hora
+    stepPlatform(state, DT, inp({ dashPressed: true, right: true }), 0.01 + DT * 2);
+    expect(p.dashT).toBeGreaterThan(0);
+  });
+
+  it('barra de explosão enche com o tempo; cheia, C dispara uma rajada de projéteis que percorre a sala até estourar nas laterais', () => {
+    const state = createPlatformGame(quietTimeline(), { seed: 11 });
+    state.nextSpawnIn = 999;
+    const p = state.player;
+    const room = currentRoom(state);
+    const collectBursts = (steps: number) => {
+      const out: Array<{ x: number; y: number; hit: boolean }> = [];
+      for (let i = 0; i < steps; i++) {
+        stepPlatform(state, DT, inp(), 0);
+        for (const ev of state.events) {
+          if (ev.type === 'blastBurst') out.push({ x: ev.x, y: ev.y, hit: ev.hit });
+        }
+      }
+      return out;
+    };
+    place(state, 400);
+    // 1 segundo de jogo enche 1/P_CHARGE_TIME da barra
+    run(state, 60, inp(), 0);
+    expect(p.charge).toBeCloseTo(60 * DT / P_CHARGE_TIME, 2);
+    // inimigo à direita, na frente do jogador
+    const e = makeEnemy(state, 'vox', p.x + 140, GROUND_Y - 20);
+    e.id = 901;
+    state.enemies.push(e);
+    state.classCounts.vox = 1;
+    // barra ainda não cheia: C não dispara nada
+    stepPlatform(state, DT, inp({ blastPressed: true }), 0);
+    expect(state.events.some((ev) => ev.type === 'blast')).toBe(false);
+    expect(state.blastShots.length).toBe(0);
+    expect(e.hp).toBe(e.maxHp);
+    // termina de encher
+    run(state, 120, inp(), 0);
+    expect(p.charge).toBe(1);
+    // olhando para a esquerda: a rajada vai para a esquerda e não acerta o inimigo à direita
+    p.facing = -1;
+    stepPlatform(state, DT, inp({ blastPressed: true }), 0);
+    const leftBlast = state.events.find((ev) => ev.type === 'blast');
+    expect(leftBlast && leftBlast.type === 'blast' ? leftBlast.x : room.width).toBeLessThan(p.x);
+    expect(state.blastShots.length).toBe(P_BLAST_COUNT);
+    expect(state.blastShots.every((s) => s.vx < 0 && s.wallX === 0)).toBe(true);
+    expect(p.charge).toBe(0);
+    // no meio do caminho os projéteis continuam vivos (não estouram antes)
+    run(state, 3, inp(), 0);
+    expect(state.events.some((ev) => ev.type === 'blastBurst')).toBe(false);
+    expect(state.blastShots.length).toBe(P_BLAST_COUNT);
+    // percorrem até a lateral esquerda e só lá estouram
+    const leftBursts = collectBursts(160);
+    expect(state.blastShots.length).toBe(0);
+    expect(leftBursts.length).toBe(P_BLAST_COUNT);
+    expect(leftBursts.every((b) => Math.abs(b.x) < 1e-6 && b.y >= P_BLAST_FAN_TOP - 16 && b.y <= P_BLAST_FAN_BOTTOM + 16)).toBe(true);
+    expect(e.hp).toBe(e.maxHp); // o inimigo à direita ficou intocado
+    // olhando para a direita: enche de novo e a rajada atravessa o inimigo e estoura na lateral direita
+    run(state, 180, inp(), 0);
+    expect(p.charge).toBe(1);
+    const e2 = makeEnemy(state, 'vox', p.x + 140, GROUND_Y - 20);
+    e2.id = 902;
+    state.enemies.push(e2);
+    state.classCounts.vox++;
+    p.facing = 1;
+    stepPlatform(state, DT, inp({ blastPressed: true }), 0);
+    expect(state.blastShots.length).toBe(P_BLAST_COUNT);
+    expect(state.blastShots.every((s) => s.vx > 0 && s.wallX === room.width)).toBe(true);
+    expect(p.charge).toBe(0);
+    const rightBursts = collectBursts(160);
+    expect(rightBursts.length).toBe(P_BLAST_COUNT);
+    expect(rightBursts.every((b) => Math.abs(b.x - room.width) < 1e-6)).toBe(true);
+    expect(e2.hp).toBeLessThan(e2.maxHp);
+  });
+
+  it('rajada da explosão apaga projéteis inimigos no caminho sem estourar antes das laterais', () => {
+    const state = createPlatformGame(quietTimeline(), { seed: 12 });
+    state.nextSpawnIn = 999;
+    const p = state.player;
+    const room = currentRoom(state);
+    place(state, 300);
+    const bx = p.x + 420;
+    let alive0 = 0;
+    for (let y = 120; y <= 620; y += 24) {
+      state.bullets.push({ x: bx, y, vx: 0, vy: 0, radius: 6, life: 99, damage: 5, friendly: false, cls: 'synth', kind: 'shot' });
+      alive0++;
+    }
+    p.charge = 1;
+    p.facing = 1;
+    stepPlatform(state, DT, inp({ blastPressed: true }), 0);
+    const bursts: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i < 160 && state.blastShots.length > 0; i++) {
+      stepPlatform(state, DT, inp(), 0);
+      for (const ev of state.events) if (ev.type === 'blastBurst') bursts.push({ x: ev.x, y: ev.y });
+    }
+    expect(state.blastShots.length).toBe(0);
+    // os projéteis atravessaram a coluna de projéteis inimigos e apagaram alguns
+    expect(state.bullets.filter((b) => !b.friendly && b.life > 0).length).toBeLessThan(alive0);
+    // nenhum estourou antes: todos terminaram na lateral direita
+    expect(bursts.length).toBe(P_BLAST_COUNT);
+    expect(bursts.every((b) => Math.abs(b.x - room.width) < 1e-6)).toBe(true);
+  });
+
+  it('rajada fere o chefe ao atravessar a arena e estoura nas laterais', () => {
+    const state = createBossGame(quietTimeline(), { seed: 5 });
+    const p = state.player;
+    const b = state.boss!;
+    p.x = 220;
+    p.y = GROUND_Y;
+    p.facing = 1;
+    p.charge = 1;
+    const hp0 = b.hp;
+    stepPlatform(state, DT, inp({ blastPressed: true }), 0);
+    expect(state.blastShots.length).toBe(P_BLAST_COUNT);
+    const bursts: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i < 120 && state.blastShots.length > 0; i++) {
+      stepPlatform(state, DT, inp(), 0);
+      for (const ev of state.events) if (ev.type === 'blastBurst') bursts.push({ x: ev.x, y: ev.y });
+    }
+    expect(state.blastShots.length).toBe(0);
+    expect(b.hp).toBeLessThan(hp0);
+    expect(bursts.length).toBe(P_BLAST_COUNT);
+    expect(bursts.every((e) => Math.abs(e.x - currentRoom(state).width) < 1e-6)).toBe(true);
+  });
+
+  it('X (ataque básico) golpeia na direção em que olha, mesmo com a mira do mouse para o outro lado', () => {
+    const state = createPlatformGame(quietTimeline(), { seed: 11 });
+    state.nextSpawnIn = 999;
+    const p = state.player;
+    place(state, 400);
+    const e = makeEnemy(state, 'vox', p.x + 62, GROUND_Y - 70);
+    e.id = 902;
+    state.enemies.push(e);
+    state.classCounts.vox = 1;
+    // olhando para a esquerda (e mouse à direita): o golpe vai para a esquerda e não acerta
+    p.facing = -1;
+    stepPlatform(state, DT, inp({ attack: true, aimX: p.x + 100, aimY: p.y - 21 }), 0);
+    expect(e.hp).toBe(e.maxHp);
+    expect(p.swingAng).toBeCloseTo(Math.PI, 5);
+    // espera a recarga da espada, olha para a direita (mouse à esquerda) e X acerta em frente
+    run(state, 20, inp(), 0);
+    p.facing = 1;
+    stepPlatform(state, DT, inp({ attack: true, aimX: p.x - 100, aimY: p.y - 21 }), 0);
+    expect(e.hp).toBeLessThan(e.maxHp);
+    const sw = state.events.find((ev) => ev.type === 'sword');
+    expect(sw && sw.type === 'sword' ? Math.cos(sw.angle) : 0).toBeGreaterThan(0.9);
+    expect(p.swingAng).toBeCloseTo(0, 5);
   });
 });

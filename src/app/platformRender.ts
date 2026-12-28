@@ -1,4 +1,5 @@
 import { frameAt, sectionAt } from '../core/analysis';
+import { BOSS_MOTION, bossMotionModeLabel } from '../core/bossMotion';
 import { ENEMIES, ENEMY_ORDER } from '../core/enemies';
 import { MOVESET } from '../core/movesetConfig';
 import {
@@ -12,7 +13,6 @@ import {
 } from '../core/platformWorld';
 import type { SectionLabel } from '../core/types';
 import {
-  P_DASH_CD,
   P_SWORD_ANIM,
   P_SWORD_ARC,
   P_SWORD_RANGE,
@@ -284,6 +284,29 @@ export class PlatformRenderer {
       } else if (ev.type === 'dash') {
         this.rings.push({ x: ev.x, y: ev.y, r0: 8, r1: 40, life: 0.22, maxLife: 0.22, color: PLAYER_COLOR, width: 2.5 });
         this.spawnParticles(ev.x, ev.y, 6, PLAYER_COLOR, 120, 0.25, 2.4, 0);
+      } else if (ev.type === 'stomp') {
+        // quicou no chefe: anel no ponto do quique
+        this.rings.push({ x: ev.x, y: ev.y, r0: 10, r1: 46, life: 0.2, maxLife: 0.2, color: ABILITIES.doubleJump.color, width: 2.8 });
+        this.spawnParticles(ev.x, ev.y, 10, '#ffe6a8', 190, 0.3, 2.4, 140);
+        this.shake = Math.max(this.shake, 4);
+      } else if (ev.type === 'blast') {
+        // rajada carregada (C): clarão no cano, de onde saem os projéteis em leque
+        this.shake = Math.max(this.shake, 7);
+        this.rings.push({ x: ev.x, y: ev.y, r0: 6, r1: ev.radius, life: 0.22, maxLife: 0.22, color: '#ffe6a8', width: 4 });
+        this.rings.push({ x: ev.x, y: ev.y, r0: 4, r1: ev.radius * 0.7, life: 0.16, maxLife: 0.16, color: '#ffffff', width: 2.6 });
+        this.spawnParticles(ev.x, ev.y, 16, '#ffb347', 320, 0.45, 3, 80);
+        this.spawnParticles(ev.x, ev.y, 8, '#fff3d6', 220, 0.32, 2.4, 20);
+      } else if (ev.type === 'blastBurst') {
+        // projétil da rajada estourando na lateral (parede/sólido/limite da sala)
+        this.shake = Math.max(this.shake, 9);
+        this.rings.push({ x: ev.x, y: ev.y, r0: 10, r1: ev.radius, life: 0.3, maxLife: 0.3, color: '#ffe6a8', width: 4.6 });
+        this.rings.push({ x: ev.x, y: ev.y, r0: 6, r1: ev.radius * 0.7, life: 0.2, maxLife: 0.2, color: '#ffffff', width: 2.8 });
+        this.rings.push({ x: ev.x, y: ev.y, r0: 4, r1: ev.radius * 1.35, life: 0.38, maxLife: 0.38, color: rgba('#ff9f43', 0.7), width: 2.2 });
+        this.spawnParticles(ev.x, ev.y, 14, '#ffb347', 320, 0.5, 3, 120);
+        this.spawnParticles(ev.x, ev.y, 8, '#fff3d6', 230, 0.38, 2.6, 40);
+        if (ev.hit) {
+          this.spawnParticles(ev.x, ev.y, 8, '#ffffff', 260, 0.34, 2.6, 80);
+        }
       } else if (ev.type === 'jump') {
         if (ev.double) {
           this.rings.push({ x: ev.x, y: ev.y - 10, r0: 6, r1: 28, life: 0.24, maxLife: 0.24, color: ABILITIES.doubleJump.color, width: 2.5 });
@@ -310,6 +333,25 @@ export class PlatformRenderer {
         // poeira subindo dos dois lados
         this.spawnParticles(ev.x - 16, ev.y - 2, 6, '#ffe6a8', 170, 0.4, 2.8, 220);
         this.spawnParticles(ev.x + 16, ev.y - 2, 6, '#ffe6a8', 170, 0.4, 2.8, 220);
+      } else if (ev.type === 'bossStrike') {
+        const c = ENEMIES[ev.cls].color;
+        if (ev.kind === 'lane') {
+          // corte horizontal atravessando a arena
+          this.shake = Math.max(this.shake, 7);
+          this.rings.push({ x: ev.x, y: ev.y, r0: 18, r1: 120, life: 0.22, maxLife: 0.22, color: c, width: 3 });
+          this.spawnParticles(ev.x, ev.y, 14, c, 320, 0.3, 2.8, 0);
+        } else if (ev.kind === 'orb') {
+          // orbe de vibrato nascendo da boca
+          this.rings.push({ x: ev.x, y: ev.y, r0: 6, r1: 26, life: 0.2, maxLife: 0.2, color: c, width: 2.4 });
+          this.spawnParticles(ev.x, ev.y, 8, c, 160, 0.3, 2.4, 0);
+          this.shake = Math.max(this.shake, 2.5);
+        } else {
+          // coluna de grave / coluna do acorde
+          this.shake = Math.max(this.shake, 8);
+          this.rings.push({ x: ev.x, y: GROUND_Y - 4, r0: 10, r1: 90, life: 0.24, maxLife: 0.24, color: c, width: 3 });
+          this.rings.push({ x: ev.x, y: ev.y, r0: 8, r1: 34, life: 0.2, maxLife: 0.2, color: '#ffffff', width: 2 });
+          this.spawnParticles(ev.x, GROUND_Y - 4, 12, c, 220, 0.4, 2.8, 240);
+        }
       } else if (ev.type === 'takeoff') {
         const c = ENEMIES[ev.cls].color;
         this.shake = Math.max(this.shake, 4);
@@ -506,8 +548,10 @@ export class PlatformRenderer {
     this.drawGate(ctx, state, room);
     this.drawDoorHints(ctx, state, room);
     if (state.boss) this.drawBoss(ctx, state, musicTime);
+    this.drawBossHazards(ctx, state);
     this.drawShocks(ctx, state);
     this.drawBullets(ctx, state);
+    this.drawBlastShots(ctx, state);
     this.drawEnemies(ctx, state);
     this.drawPlayer(ctx, state);
     this.drawParticles(ctx);
@@ -1110,6 +1154,437 @@ export class PlatformRenderer {
   }
 
   /** O CHEFE "A MÚSICA": corpo-astro com rosto, 6 instrumentos orbitando e barra de vida segmentada por seção. */
+  /** Projéteis da explosão carregada (C): cometas de fogo em leque atravessando a sala até a lateral. */
+  private drawBlastShots(ctx: CanvasRenderingContext2D, state: PlatformState): void {
+    for (const s of state.blastShots) {
+      const ang = Math.atan2(s.vy, s.vx);
+      const pulse = 0.86 + 0.14 * Math.sin(s.age * 36 + s.seed);
+      const r = s.radius * pulse;
+      ctx.save();
+      ctx.translate(s.x, s.y);
+      ctx.rotate(ang);
+      // cauda luminosa
+      const trail = 58;
+      const grad = ctx.createLinearGradient(-trail, 0, 3, 0);
+      grad.addColorStop(0, 'rgba(255,159,67,0)');
+      grad.addColorStop(0.5, 'rgba(255,159,67,0.5)');
+      grad.addColorStop(0.85, 'rgba(255,209,102,0.9)');
+      grad.addColorStop(1, 'rgba(255,248,230,0.95)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(-trail, 0);
+      ctx.quadraticCurveTo(-trail * 0.4, -r * 1.05, 3, -r * 0.68);
+      ctx.lineTo(3, r * 0.68);
+      ctx.quadraticCurveTo(-trail * 0.4, r * 1.05, -trail, 0);
+      ctx.fill();
+      // núcleo incandescente
+      ctx.shadowColor = '#ff9f43';
+      ctx.shadowBlur = 24;
+      const core = ctx.createRadialGradient(2, 0, 1, 0, 0, r * 1.3);
+      core.addColorStop(0, '#fffaf0');
+      core.addColorStop(0.42, '#ffd166');
+      core.addColorStop(1, 'rgba(255,120,40,0)');
+      ctx.fillStyle = core;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 1.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      // faíscas girando em volta
+      ctx.fillStyle = 'rgba(255,236,190,0.9)';
+      for (let k = 0; k < 3; k++) {
+        const a = s.age * 22 + s.seed + k * 2.1;
+        const ox = Math.cos(a) * r * 0.9 - 6;
+        const oy = Math.sin(a) * r * 0.9;
+        ctx.beginPath();
+        ctx.arc(ox, oy, 1.7, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  /** Tecla de piano estilizada (marfim com contorno colorido e tecla preta). */
+  private drawPianoKeyShape(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    hw: number,
+    hh: number,
+    color: string,
+    alpha: number,
+  ): void {
+    ctx.save();
+    ctx.globalAlpha *= alpha;
+    roundRectPath(ctx, x - hw, y - hh, hw * 2, hh * 2, 7);
+    ctx.fillStyle = color;
+    ctx.fill();
+    roundRectPath(ctx, x - hw + 3, y - hh + 3, hw * 2 - 6, hh * 2 - 6, 5);
+    ctx.fillStyle = '#fff8e7';
+    ctx.fill();
+    roundRectPath(ctx, x - hw * 0.34, y - hh + 2, hw * 0.68, hh * 0.95, 3);
+    ctx.fillStyle = '#141021';
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.fillRect(x - hw + 6, y - hh + 5, 3, hh * 2 - 10);
+    ctx.restore();
+  }
+
+  /**
+   * Golpes do chefe (modo boss): AVISOS (delay > 0) e efeitos vivos (live).
+   * Cada instrumento tem uma linguagem visual própria e diz como desviar:
+   *  - Drummer: anel no chão (pule ou saia da área)
+   *  - Basser:  coluna larga no seu X (saia para o lado)
+   *  - Guiter:  faixa horizontal na sua altura (suba/desça da faixa)
+   *  - Synth:   colunas de equalizador em sequência (vá para uma faixa segura)
+   *  - Piano:   teclas caindo com marcador no chão (desvie pelos vãos)
+   *  - Vocal:   boca brilhando; depois orbes de vibrato que perseguem (corte/ corra)
+   */
+  private drawBossHazards(ctx: CanvasRenderingContext2D, state: PlatformState): void {
+    const boss = state.boss;
+    if (!boss) return;
+    const t = this.animT;
+    const W = currentRoom(state).width;
+    for (const h of state.bossHazards) {
+      const color = ENEMIES[h.cls].color;
+      const k = clamp(1 - h.delay / Math.max(1e-3, h.delay0), 0, 1); // progresso do aviso 0..1
+      const pulse = 0.55 + 0.45 * Math.sin(t * (10 + 10 * k));
+      ctx.save();
+      if (!h.live) {
+        // ================= AVISO (telegrafo) =================
+        if (h.kind === 'shock') {
+          // Drummer: área da batida no chão; anel tracejado fecha o aviso
+          const rMax = h.hw;
+          const rNow = rMax * (0.35 + 0.65 * k);
+          ctx.globalAlpha = 0.1 + 0.14 * k;
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.ellipse(h.x, GROUND_Y, rMax, 10 + rMax * 0.13, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.globalAlpha = 0.45 + 0.5 * k * pulse;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 3;
+          ctx.setLineDash([12, 9]);
+          ctx.lineDashOffset = -t * 60;
+          ctx.beginPath();
+          ctx.ellipse(h.x, GROUND_Y, rNow, 9 + rNow * 0.13, 0, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.globalAlpha = 0.8;
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.ellipse(h.x, GROUND_Y, rMax, 10 + rMax * 0.13, 0, 0, Math.PI * 2);
+          ctx.stroke();
+          // marca central
+          ctx.fillStyle = color;
+          ctx.globalAlpha = 0.45 + 0.5 * k;
+          ctx.beginPath();
+          ctx.ellipse(h.x, GROUND_Y, 34 + 22 * k, 6 + 4 * k, 0, 0, Math.PI * 2);
+          ctx.fill();
+          // setas "pule"
+          ctx.globalAlpha = 0.55 + 0.4 * pulse;
+          ctx.strokeStyle = '#fff2c8';
+          ctx.lineWidth = 2.4;
+          ctx.lineCap = 'round';
+          for (const sx of [-1, 1]) {
+            const ax = h.x + sx * 26;
+            ctx.beginPath();
+            ctx.moveTo(ax - 8, GROUND_Y - 26 - 10 * k);
+            ctx.lineTo(ax, GROUND_Y - 42 - 10 * k);
+            ctx.lineTo(ax + 8, GROUND_Y - 26 - 10 * k);
+            ctx.stroke();
+          }
+        } else if (h.kind === 'column') {
+          // Basser: coluna de grave larga no seu X, setas pesadas caindo
+          const x0 = h.x - h.hw;
+          const w = h.hw * 2;
+          const g = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+          g.addColorStop(0, rgba(color, 0.05));
+          g.addColorStop(0.6, rgba(color, 0.14 + 0.16 * k));
+          g.addColorStop(1, rgba(color, 0.34 + 0.22 * k));
+          ctx.fillStyle = g;
+          ctx.fillRect(x0, 0, w, GROUND_Y);
+          ctx.globalAlpha = 0.55 + 0.4 * pulse;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2.5;
+          ctx.setLineDash([14, 10]);
+          ctx.lineDashOffset = t * 70;
+          ctx.beginPath();
+          ctx.moveTo(x0, 0);
+          ctx.lineTo(x0, GROUND_Y);
+          ctx.moveTo(x0 + w, 0);
+          ctx.lineTo(x0 + w, GROUND_Y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.globalAlpha = 0.45 + 0.4 * pulse;
+          ctx.fillStyle = color;
+          const fallY = (t * 260) % 150;
+          for (let j = 0; j < 4; j++) {
+            const yy = 30 + ((fallY + j * 160) % 600);
+            const ww = 12 + 12 * k;
+            ctx.beginPath();
+            ctx.moveTo(h.x - ww, yy);
+            ctx.lineTo(h.x + ww, yy);
+            ctx.lineTo(h.x, yy + ww * 1.3);
+            ctx.closePath();
+            ctx.fill();
+          }
+          ctx.globalAlpha = 0.35 + 0.45 * k;
+          ctx.beginPath();
+          ctx.ellipse(h.x, GROUND_Y, h.hw, 9 + h.hw * 0.12, 0, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (h.kind === 'chord') {
+          // Synth: pilar de equalizador (arpejo — cada coluna acende em sequência)
+          const x0 = h.x - h.hw;
+          const w = h.hw * 2;
+          ctx.globalAlpha = 0.1 + 0.16 * k;
+          ctx.fillStyle = color;
+          ctx.fillRect(x0, 0, w, GROUND_Y);
+          ctx.globalAlpha = 0.55 + 0.4 * pulse;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2.2;
+          ctx.strokeRect(x0, 0, w, GROUND_Y);
+          const bars = 5;
+          for (let j = 0; j < bars; j++) {
+            const bx = x0 + ((j + 0.5) * w) / bars;
+            const bh = 60 + 90 * k + 30 * Math.sin(t * 18 + j * 1.7);
+            ctx.globalAlpha = 0.3 + 0.25 * pulse;
+            ctx.fillStyle = color;
+            ctx.fillRect(bx - (w / bars) * 0.28, GROUND_Y - bh, (w / bars) * 0.56, bh);
+          }
+          ctx.globalAlpha = 0.4 + 0.4 * k;
+          ctx.beginPath();
+          ctx.ellipse(h.x, GROUND_Y, h.hw, 9, 0, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (h.kind === 'lane') {
+          // Guiter: faixa horizontal na sua altura; chevrons abrem para os lados
+          const y0 = h.y - h.hh;
+          const bh = h.hh * 2;
+          const g = ctx.createLinearGradient(0, y0, 0, y0 + bh);
+          g.addColorStop(0, rgba(color, 0.04));
+          g.addColorStop(0.5, rgba(color, 0.22 + 0.2 * k));
+          g.addColorStop(1, rgba(color, 0.04));
+          ctx.fillStyle = g;
+          ctx.fillRect(0, y0, W, bh);
+          ctx.globalAlpha = 0.6 + 0.35 * pulse;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2.4;
+          ctx.setLineDash([18, 10]);
+          ctx.lineDashOffset = -t * 160;
+          ctx.beginPath();
+          ctx.moveTo(0, y0);
+          ctx.lineTo(W, y0);
+          ctx.moveTo(0, y0 + bh);
+          ctx.lineTo(W, y0 + bh);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.globalAlpha = 0.4 + 0.4 * k * pulse;
+          ctx.strokeStyle = '#fff2f4';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(0, h.y);
+          ctx.lineTo(W, h.y);
+          ctx.stroke();
+          const step = 90;
+          const shift = (t * 220) % step;
+          ctx.globalAlpha = 0.5 + 0.3 * pulse;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2.4;
+          ctx.lineCap = 'round';
+          for (let x = shift; x < W; x += step) {
+            const dirS = x < W / 2 ? -1 : 1;
+            ctx.beginPath();
+            ctx.moveTo(x - dirS * 7, h.y - 7);
+            ctx.lineTo(x + dirS * 5, h.y);
+            ctx.lineTo(x - dirS * 7, h.y + 7);
+            ctx.stroke();
+          }
+        } else if (h.kind === 'key') {
+          // Piano: guia vertical + marcador no chão + tecla fantasma descendo
+          const x0 = h.x - h.hw;
+          const w = h.hw * 2;
+          ctx.globalAlpha = 0.22 + 0.25 * k;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([10, 10]);
+          ctx.beginPath();
+          ctx.moveTo(x0, 0);
+          ctx.lineTo(x0, GROUND_Y);
+          ctx.moveTo(x0 + w, 0);
+          ctx.lineTo(x0 + w, GROUND_Y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.globalAlpha = 0.28 + 0.4 * k;
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.ellipse(h.x, GROUND_Y, h.hw * 1.1, 8 + h.hw * 0.16, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.globalAlpha = 0.6 + 0.35 * pulse;
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.ellipse(h.x, GROUND_Y, h.hw * 1.1, 8 + h.hw * 0.16, 0, 0, Math.PI * 2);
+          ctx.stroke();
+          const ghostY = 22 + (GROUND_Y - 70) * k;
+          ctx.globalAlpha = 0.35 + 0.35 * k;
+          this.drawPianoKeyShape(ctx, h.x, ghostY, h.hw, h.hh, color, 1);
+        } else {
+          // Vocal: a boca do chefe brilha enquanto junta o fôlego (os orbes nascem dela)
+          const bx = boss.x;
+          const by = boss.y;
+          ctx.globalAlpha = 0.35 + 0.35 * pulse;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2.5;
+          ctx.lineCap = 'round';
+          for (let j = 0; j < 2; j++) {
+            const rr = boss.radius + 10 + j * 12 + 6 * k;
+            ctx.beginPath();
+            ctx.arc(bx, by, rr, -0.7 + j * 0.3, 0.7 - j * 0.3);
+            ctx.stroke();
+          }
+          ctx.globalAlpha = 0.5 + 0.4 * k;
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.arc(bx, by + boss.radius * 0.42, 6 + 8 * k, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        // ================= GOLPE VIVO =================
+        if (h.kind === 'column' || h.kind === 'chord') {
+          // pilar de energia descendo do céu até o chão
+          const fade = clamp(h.life / Math.max(1e-3, h.life0), 0, 1);
+          const grow = 0.85 + 0.15 * (1 - fade);
+          const x0 = h.x - h.hw * grow;
+          const w = h.hw * 2 * grow;
+          ctx.globalAlpha = fade;
+          ctx.shadowColor = color;
+          ctx.shadowBlur = 26;
+          const g = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+          g.addColorStop(0, rgba(color, 0.15));
+          g.addColorStop(0.55, rgba(color, 0.7));
+          g.addColorStop(1, 'rgba(255,255,255,0.95)');
+          ctx.fillStyle = g;
+          ctx.fillRect(x0, 0, w, GROUND_Y);
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = 'rgba(255,255,255,0.92)';
+          ctx.fillRect(h.x - Math.max(3, h.hw * 0.14), 0, Math.max(6, h.hw * 0.28), GROUND_Y);
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.ellipse(h.x, GROUND_Y, h.hw * (1.2 + (1 - fade) * 0.9), 12 + (1 - fade) * 26, 0, 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (h.kind === 'lane') {
+          // corte horizontal: clarão na faixa + frentes abrindo a partir do chefe
+          const fade = clamp(h.life / Math.max(1e-3, h.life0), 0, 1);
+          const y0 = h.y - h.hh;
+          const bh = h.hh * 2;
+          ctx.globalAlpha = fade;
+          ctx.shadowColor = color;
+          ctx.shadowBlur = 24;
+          ctx.fillStyle = rgba(color, 0.65);
+          ctx.fillRect(0, y0, W, bh);
+          ctx.fillStyle = 'rgba(255,255,255,0.92)';
+          ctx.fillRect(0, h.y - Math.max(2, h.hh * 0.22), W, Math.max(4, h.hh * 0.44));
+          ctx.shadowBlur = 0;
+          const prog = 1 - fade;
+          for (const s of [-1, 1]) {
+            const fx = boss.x + s * prog * (W * 0.55);
+            ctx.globalAlpha = fade * 0.85;
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            ctx.moveTo(fx, y0 - 6);
+            ctx.lineTo(fx, y0 + bh + 6);
+            ctx.stroke();
+          }
+        } else if (h.kind === 'key') {
+          if (!h.done) {
+            // tecla caindo: sombra no chão cresce com a proximidade
+            const near = clamp(h.y / GROUND_Y, 0, 1);
+            ctx.globalAlpha = 0.25 + 0.35 * near;
+            ctx.fillStyle = '#000000';
+            ctx.beginPath();
+            ctx.ellipse(h.x, GROUND_Y, h.hw * (0.7 + 0.5 * near), 6 + 4 * near, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.globalAlpha = 0.55 + 0.4 * near;
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.ellipse(h.x, GROUND_Y, h.hw * 1.1, 8 + h.hw * 0.16, 0, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+            ctx.shadowColor = color;
+            ctx.shadowBlur = 18;
+            this.drawPianoKeyShape(ctx, h.x, h.y, h.hw, h.hh, color, 1);
+          } else {
+            // impacto no chão
+            const fade = clamp(h.life / Math.max(1e-3, h.life0), 0, 1);
+            ctx.globalAlpha = fade * 0.8;
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            ctx.ellipse(h.x, GROUND_Y, h.hw * (1.4 + (1 - fade) * 1.6), 12 + (1 - fade) * 12, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.globalAlpha = fade;
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 2.4;
+            ctx.beginPath();
+            ctx.ellipse(h.x, GROUND_Y, h.hw * (1.1 + (1 - fade) * 0.9), 10 + (1 - fade) * 8, 0, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        } else {
+          // orbe de vibrato vivo (persegue; a espada corta)
+          ctx.translate(h.x, h.y);
+          ctx.save();
+          ctx.rotate(Math.atan2(h.vy, h.vx));
+          ctx.shadowColor = color;
+          ctx.shadowBlur = 18;
+          ctx.strokeStyle = rgba(color, 0.5);
+          ctx.lineWidth = 5;
+          ctx.beginPath();
+          ctx.moveTo(-26, 0);
+          ctx.lineTo(-4, 0);
+          ctx.stroke();
+          // ondulação do vibrato
+          ctx.strokeStyle = rgba(color, 0.9);
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          for (let j = 0; j < 12; j++) {
+            const px = -30 - j * 5;
+            const py = Math.sin(t * 24 + j * 1.1) * 5 * (j / 11);
+            if (j === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          for (let j = 0; j < 8; j++) {
+            const rr = j % 2 === 0 ? h.hw * 1.6 : h.hw * 0.6;
+            const a2 = (j / 8) * Math.PI * 2;
+            const px = Math.cos(a2) * rr;
+            const py = Math.sin(a2) * rr;
+            if (j === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.closePath();
+          ctx.fill();
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = '#1a0b26';
+          ctx.beginPath();
+          ctx.arc(0, 0, h.hw * 0.38, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+          ctx.globalAlpha = 0.35 + 0.25 * Math.sin(t * 12);
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(0, 0, h.hw + 6, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+  }
+
   private drawBoss(ctx: CanvasRenderingContext2D, state: PlatformState, musicTime: number): void {
     const b = state.boss;
     if (!b) return;
@@ -1121,15 +1596,69 @@ export class PlatformRenderer {
     const by = b.y;
     const r = b.radius;
     const t = this.animT;
+    const mo = b.motion;
     // a música agora manda no visual: energia (RMS) = tamanho/ritmo/expressão do corpo;
     // intensidade de cada canal = tamanho/brilho do orbe do instrumento
     const energy = clamp(frame.energy, 0, 1);
 
-    // sombra no chão
+    // rastro da IA de movimento (deriva/arcos/figura-8/investida/mergulho): bolhas que somem
+    if (mo.trail.length > 1) {
+      ctx.save();
+      for (const pt of mo.trail) {
+        const k = clamp(1 - pt.age / BOSS_MOTION.trailLife, 0, 1);
+        if (k <= 0) continue;
+        ctx.globalAlpha = 0.26 * k * k;
+        ctx.fillStyle = '#c77dff';
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, r * (0.25 + 0.45 * k), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // mergulho: durante o aviso, coluna-alvo no chão e guia vertical (dá tempo de sair)
+    const diveAim = mo.mode === 'dive' && mo.modeTime < mo.seg1 ? clamp(1 - mo.modeTime / Math.max(0.01, mo.seg1), 0, 1) : 0;
+    if (diveAim > 0) {
+      const gx = mo.toX;
+      const colW = r * 1.35;
+      ctx.save();
+      const gradV = ctx.createLinearGradient(0, by, 0, GROUND_Y);
+      gradV.addColorStop(0, 'rgba(255,93,115,0)');
+      gradV.addColorStop(1, `rgba(255,93,115,${0.22 * diveAim})`);
+      ctx.fillStyle = gradV;
+      ctx.fillRect(gx - colW / 2, by, colW, GROUND_Y - by);
+      ctx.strokeStyle = `rgba(255,93,115,${0.55 * diveAim})`;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([10, 8]);
+      ctx.beginPath();
+      ctx.moveTo(gx - colW / 2, GROUND_Y);
+      ctx.lineTo(gx - colW / 2, by);
+      ctx.moveTo(gx + colW / 2, GROUND_Y);
+      ctx.lineTo(gx + colW / 2, by);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 0.6 + 0.3 * Math.sin(t * 30);
+      ctx.strokeStyle = '#ff5d73';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(gx, GROUND_Y, colW * (0.9 + 0.2 * diveAim), 11, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(gx - 9, GROUND_Y - 9);
+      ctx.lineTo(gx + 9, GROUND_Y + 9);
+      ctx.moveTo(gx + 9, GROUND_Y - 9);
+      ctx.lineTo(gx - 9, GROUND_Y + 9);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // sombra no chão (segue o alvo do mergulho; diminui quando o corpo sobe)
+    const shadowX = mo.mode === 'dive' ? mo.toX : bx;
+    const shadowK = clamp(1 - (GROUND_Y - by) / 360, 0.45, 1);
     ctx.save();
-    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillStyle = `rgba(0,0,0,${0.35 * (0.5 + 0.5 * shadowK)})`;
     ctx.beginPath();
-    ctx.ellipse(bx, GROUND_Y + 2, r * 1.15, 8, 0, 0, Math.PI * 2);
+    ctx.ellipse(shadowX, GROUND_Y + 2, r * 1.15 * shadowK, 8 * shadowK, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
@@ -1143,7 +1672,11 @@ export class PlatformRenderer {
       const active = frame.active[c];
       const inten = frame.intensity[c];
       const on = frame.onset[c];
-      const rad = 5 + 15 * inten + on * 4; // orbe cresce com o "alto/baixo" do canal
+      // o orbe pulsa na batida do PRÓPRIO canal (onset) e cresce com a intensidade;
+      // durante o aviso do golpe ele pulsa forte e a área aparece no chão/arena.
+      const acting = b.act !== null && b.act.cls === c;
+      const windup = acting && b.act !== null && !b.act.struck;
+      const rad = (5 + 15 * inten + on * 6) * (windup ? 1 + 0.12 * Math.sin(t * 22) : 1);
       ctx.save();
       // fio da órbita
       ctx.globalAlpha = active ? 0.12 + 0.22 * inten : 0.06;
@@ -1169,6 +1702,25 @@ export class PlatformRenderer {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(ENEMIES[c].label[0]!, ox, oy + 0.5);
+      // pulso de batida: um anel rápido quando o canal do orbe bate (onset)
+      if (active && on > 0.24) {
+        ctx.globalAlpha = clamp(0.35 + 0.55 * on, 0, 0.9);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(ox, oy, rad + 5 + 6 * Math.min(1, on), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      // halo de quem está devendo o golpe (aviso até a batida)
+      if (acting) {
+        const k = b.act ? clamp(1 - b.act.windup / Math.max(0.01, b.act.windup0), 0, 1) : 0;
+        ctx.globalAlpha = windup ? 0.55 + 0.35 * Math.sin(t * 18) : 0.28;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = windup ? 3 : 2;
+        ctx.beginPath();
+        ctx.arc(ox, oy, rad + 11 + k * 6, 0, Math.PI * 2);
+        ctx.stroke();
+      }
       ctx.restore();
     });
 
@@ -1261,6 +1813,16 @@ export class PlatformRenderer {
       ctx.arc(0, 0, r + 12, 0, Math.PI * 2);
       ctx.stroke();
     }
+    ctx.restore();
+
+    // rótulo discreto do modo de movimento escolhido pela IA do RMS
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 10px "Segoe UI", system-ui, sans-serif';
+    ctx.globalAlpha = 0.6;
+    ctx.fillStyle = mo.mode === 'dive' || mo.mode === 'sweep' ? '#ff9aa8' : '#cfd9ee';
+    ctx.fillText(bossMotionModeLabel(mo.mode).toUpperCase(), bx, by - r - 20);
     ctx.restore();
 
     // BARRA DE VIDA DO CHEFE no topo central (segmentos = seções da música)
@@ -1915,13 +2477,14 @@ export class PlatformRenderer {
       ctx.fill();
     }
 
-    // rastro de investida
+    // rastro de investida (segue a direção do dash, inclusive vertical/diagonal)
     if (p.dashT > 0) {
       for (let i = 1; i <= 5; i++) {
-        const gx = bx - p.dashDir * i * 17;
+        const gx = bx - p.dashDirX * i * 17;
+        const gy = by - p.dashDirY * i * 17;
         ctx.globalAlpha = 0.26 - i * 0.04;
         ctx.fillStyle = PLAYER_COLOR;
-        roundRectPath(ctx, gx - w / 2, top, w, h, 8);
+        roundRectPath(ctx, gx - w / 2, gy - h, w, h, 8);
         ctx.fill();
       }
       ctx.globalAlpha = 1;
@@ -1984,18 +2547,20 @@ export class PlatformRenderer {
     ctx.arc(bx + p.facing * 3.5, top + 10, 1.8, 0, Math.PI * 2);
     ctx.fill();
 
-    // braço + ESPADA apontados para a mira (com arco de golpe ao clicar)
+    // braço + ESPADA apontados para a mira (com arco de golpe ao clicar / X)
+    // durante o golpe usa o ângulo registrado no swing (X = direção em que olha; mouse = mira)
+    const swinging = p.shootAnim > 0;
+    const swingAim = swinging ? p.swingAng : aimAngle;
     const hx0 = bx;
     const hy0 = top + 21;
-    const swinging = p.shootAnim > 0;
     const prog = swinging ? clamp(1 - p.shootAnim / P_SWORD_ANIM, 0, 1) : 0;
     const eased = 1 - (1 - prog) * (1 - prog);
-    const restOffset = -0.95 * (Math.cos(aimAngle) >= 0 ? 1 : -1);
-    const bladeAngle = aimAngle + (swinging ? -P_SWORD_ARC + eased * P_SWORD_ARC * 2 : restOffset);
-    // rastro do arco (crescente que varre na direção da mira)
+    const restOffset = -0.95 * (Math.cos(swingAim) >= 0 ? 1 : -1);
+    const bladeAngle = swingAim + (swinging ? -P_SWORD_ARC + eased * P_SWORD_ARC * 2 : restOffset);
+    // rastro do arco (crescente que varre na direção do golpe)
     if (swinging) {
-      const a0 = aimAngle - P_SWORD_ARC;
-      const a1 = aimAngle - P_SWORD_ARC + eased * P_SWORD_ARC * 2;
+      const a0 = swingAim - P_SWORD_ARC;
+      const a1 = swingAim - P_SWORD_ARC + eased * P_SWORD_ARC * 2;
       const rad = P_SWORD_RANGE - 24;
       const fade = 1 - eased * 0.55;
       ctx.save();
@@ -2012,8 +2577,8 @@ export class PlatformRenderer {
       ctx.stroke();
       ctx.restore();
     }
-    const handX = hx0 + Math.cos(aimAngle) * 6 + Math.cos(bladeAngle) * 6;
-    const handY = hy0 + Math.sin(aimAngle) * 6 + Math.sin(bladeAngle) * 6;
+    const handX = hx0 + Math.cos(swingAim) * 6 + Math.cos(bladeAngle) * 6;
+    const handY = hy0 + Math.sin(swingAim) * 6 + Math.sin(bladeAngle) * 6;
     const hiltX = handX + Math.cos(bladeAngle) * 5;
     const hiltY = handY + Math.sin(bladeAngle) * 5;
     const tipX = handX + Math.cos(bladeAngle) * 38;
@@ -2050,7 +2615,7 @@ export class PlatformRenderer {
     ctx.strokeStyle = '#d8ffec';
     ctx.lineWidth = 4.6;
     ctx.beginPath();
-    ctx.moveTo(bx + Math.cos(aimAngle) * 3, hy0);
+    ctx.moveTo(bx + Math.cos(swingAim) * 3, hy0);
     ctx.lineTo(handX, handY);
     ctx.stroke();
     // mão
@@ -2059,14 +2624,37 @@ export class PlatformRenderer {
     ctx.arc(handX, handY, 3.4, 0, Math.PI * 2);
     ctx.fill();
 
-    // anel de recarga da investida (quando possui o sigilo)
-    if (state.abilities.dash && p.dashCd > 0) {
-      const frac = clamp(p.dashCd / P_DASH_CD, 0, 1);
-      ctx.strokeStyle = rgba(ABILITIES.dash.color, 0.7);
+    // anel da investida: apagado enquanto está gasta (volta ao tocar o chão)
+    if (state.abilities.dash && !p.dashReady && p.dashT <= 0) {
+      ctx.strokeStyle = rgba(ABILITIES.dash.color, 0.35);
       ctx.lineWidth = 2.4;
       ctx.beginPath();
-      ctx.arc(bx, top + 17, 22, -Math.PI / 2 + (1 - frac) * Math.PI * 2, Math.PI * 1.5);
+      ctx.arc(bx, top + 17, 22, 0, Math.PI * 2);
       ctx.stroke();
+    }
+
+    // barra de carga da explosão ao redor do jogador (cheia = brilho pulsante)
+    if (state.status === 'playing' || p.charge > 0) {
+      const full = p.charge >= 1;
+      const chargeColor = full ? '#ffd166' : '#ffb347';
+      ctx.save();
+      if (full) {
+        ctx.shadowColor = chargeColor;
+        ctx.shadowBlur = 14;
+      }
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(bx, top + 17, 27, 0, Math.PI * 2);
+      ctx.stroke();
+      if (p.charge > 0) {
+        ctx.strokeStyle = chargeColor;
+        ctx.lineWidth = full ? 3 : 2.4;
+        ctx.beginPath();
+        ctx.arc(bx, top + 17, 27, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * clamp(p.charge, 0, 1));
+        ctx.stroke();
+      }
+      ctx.restore();
     }
   }
 
