@@ -88,6 +88,7 @@ function dropLeaks(raw: Record<ChannelId, RawOnset[]>): Record<ChannelId, RawOns
  * Monta a Timeline a partir dos stems separados por IA. Cada classe lê apenas o stem do
  * seu instrumento: batidas por fluxo espectral (onsets.ts), intensidade pela envoltória e
  * "ativo" por frases. Energia e brilho gerais continuam vindo da faixa inteira.
+ * `ready` traz ataques já detectados (em paralelo, por analysisClient.ts); o que faltar é lido aqui.
  */
 export function timelineFromStems(
   base: Timeline,
@@ -95,6 +96,7 @@ export function timelineFromStems(
   stems: StemMap,
   fullRate = ANALYSIS_SAMPLE_RATE,
   stemRate = STEM_SAMPLE_RATE,
+  ready: Partial<Record<ChannelId, RawOnset[]>> = {},
 ): Timeline {
   const fps = base.fps;
   const n = base.frames.length;
@@ -118,7 +120,7 @@ export function timelineFromStems(
     if (percentileOf(rel, 0.97) < STEM_SILENT_REL) continue;
     index[c] = e;
     level[c] = rel;
-    raw[c] = detectOnsets(x, stemRate, c, e);
+    raw[c] = ready[c] ?? detectOnsets(x, stemRate, c, e);
   }
   const own = dropLeaks(raw);
 

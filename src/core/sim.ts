@@ -1,4 +1,5 @@
 import { frameAt, sectionAt } from './analysis';
+import { strikeAt } from './rhythm';
 import { ENEMIES, ENEMY_ORDER } from './enemies';
 import { createRng, pickWeighted } from './rng';
 import {
@@ -398,7 +399,8 @@ function updateEnemies(state: GameState, dt: number, frame: Frame): void {
     e.hitFlash = Math.max(0, e.hitFlash - dt);
     e.intensity = frame.intensity[e.cls];
     e.active = frame.active[e.cls];
-    const onset = frame.onset[e.cls];
+    // batida exata do passo: olhar só o frame de análise mais próximo perdia 1 em cada 25
+    const onset = strikeAt(state.timeline, e.cls, state.time - dt, state.time);
     const i = e.intensity;
 
     const dx = p.x - e.x;

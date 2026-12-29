@@ -1,3 +1,5 @@
+import { RealFFT } from '../ml/fft';
+
 /**
  * FFT radix-2 in-place (tamanho potência de 2). `fft(re, im)` transforma
  * re/im no domínio da frequência. Sem dependências: roda no Node e no browser.
@@ -46,7 +48,10 @@ export function fft(re: Float64Array, im: Float64Array): void {
   }
 }
 
-/** Espectro de magnitude (bins 0..n/2, inclusive) de uma janela real. */
+let real: RealFFT | null = null;
+let frame = new Float64Array(0);
+
+/** Espectro de magnitude (bins 0..n/2, inclusive) de uma janela real. `re`/`im` são rascunho. */
 export function magnitudeSpectrum(
   samples: Float32Array,
   start: number,
@@ -56,20 +61,18 @@ export function magnitudeSpectrum(
   im: Float64Array,
   out: Float64Array,
 ): void {
+  if (real?.size !== size) real = new RealFFT(size);
+  if (frame.length !== size) frame = new Float64Array(size);
   for (let i = 0; i < size; i++) {
     const idx = start + i;
-    const s = idx >= 0 && idx < samples.length ? samples[idx]! : 0;
-    re[i] = s * window[i]!;
-    im[i] = 0;
+    frame[i] = idx >= 0 && idx < samples.length ? samples[idx]! * window[i]! : 0;
   }
-  fft(re, im);
+  real.forward(frame, re, im);
   const half = size >> 1;
-  for (let k = 0; k <= half; k++) {
-    out[k] = Math.hypot(re[k]!, im[k]!);
-  }
+  for (let k = 0; k <= half; k++) out[k] = Math.sqrt(re[k]! * re[k]! + im[k]! * im[k]!);
 }
 
-/** Janela de Hann periódica. */
+/** Janela de Hann (suaviza vazamento espectral). */
 export function hannWindow(size: number): Float64Array {
   const w = new Float64Array(size);
   for (let i = 0; i < size; i++) {

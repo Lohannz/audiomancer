@@ -1,3 +1,4 @@
+import { AIR_BUDGET } from '../src/core/movesetConfig';
 import { describe, expect, it } from 'vitest';
 import {
   BOSS_TUNING,
@@ -16,6 +17,7 @@ import {
   currentRoom,
   gateBarrier,
   makeEnemy,
+  resyncMusic,
   setSandboxClass,
   snapshotPlatform,
   stepPlatform,
@@ -682,6 +684,7 @@ describe('platformSim — movesets rítmicos', () => {
     let minVy = 0;
     let slams = 0;
     let sawShock = false;
+    let slamAt = 0;
     let maxVx = 0;
     let rolled = false;
     runWithMusic(state, 0, 3.8, (_t, s) => {
@@ -691,10 +694,13 @@ describe('platformSim — movesets rítmicos', () => {
       maxVx = Math.max(maxVx, Math.abs(e.vx));
       if (e.rushT > 0) rolled = true;
       for (const ev of s.events) if (ev.type === 'slam') slams++;
+      if (s.events.some((ev) => ev.type === 'slam')) slamAt = _t;
       if (s.shocks.length > 0) sawShock = true;
     });
     expect(moves).toEqual(['hop', 'hop', 'slamJump', 'roll']);
-    expect(minVy).toBeLessThan(-600);
+    expect(minVy).toBeLessThan(-460);
+    // o voo do salto é ajustado para o estrondo cair numa batida (a cada 0,5 s), não solto no meio
+    expect(Math.abs(slamAt - Math.round(slamAt * 2) / 2)).toBeLessThan(0.04);
     expect(slams).toBe(1);
     expect(sawShock).toBe(true);
     expect(rolled).toBe(true);
@@ -762,7 +768,7 @@ describe('platformSim — movesets rítmicos', () => {
     expect(maxVibrato).toBe(5);
   });
 
-  it('canal ativo sem batidas não dispara golpe; canal calado no meio do windup congela e retoma depois', () => {
+  it('canal ativo sem batidas não dispara golpe; canal calado no meio do windup desmarca, e na volta o golpe sai NA batida', () => {
     // guiter ativo, mas sem nenhum onset: anda, porém não executa golpe
     const noBeat = makeTimeline(8, {
       channels: { guiter: { active: true, intensity: 0.7 } },
@@ -804,18 +810,19 @@ describe('platformSim — movesets rítmicos', () => {
       if (state.events.some((ev) => ev.type === 'slash')) firedWhileSilent = true;
     }
     expect(firedWhileSilent).toBe(false);
-    expect(e.act).toBe('windup');
-    expect(e.actT).toBeCloseTo(actT0, 6);
+    // antes o windup congelava e retomava no meio: o golpe saía fora da batida
+    expect(e.act).toBe('idle');
+    expect(e.moveSeq).toBe(0); // o passo da frase não se perde
     expect(e.active).toBe(false);
-    // canal volta: o windup retoma de onde parou e o golpe sai
     state.timeline = tl;
     let firedAfter = false;
-    for (let i = 0; i < 60 && !firedAfter; i++) {
+    for (let i = 0; i < 120 && !firedAfter; i++) {
       t += DT;
       stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
       if (state.events.some((ev) => ev.type === 'slash')) firedAfter = true;
     }
     expect(firedAfter).toBe(true);
+    expect(Math.abs(t - Math.round(t))).toBeLessThan(0.03); // batidas a cada 1 s
   });
 
   it('classe assinatura: a mais característica da música vira elite (mais forte e maior)', () => {
@@ -1232,6 +1239,26 @@ describe('platformSim — sensação de música (respiro e groove)', () => {
   });
 });
 
+describe('platformSim — densidade', () => {
+  it('muitos inimigos num canal corrido não passam do teto de projéteis da sala', () => {
+    const state = createPlatformGame(beatTimeline(20, 0.25, { piano: { intensity: 0.95 } }), { seed: 3 });
+    for (let k = 0; k < 4; k++) {
+      const e = makeEnemy(state, 'piano', 500 + k * 90, GROUND_Y);
+      state.enemies.push(e);
+    }
+    let most = 0;
+    let shots = 0;
+    for (let i = 0; i < 15 * 60; i++) {
+      state.player.invuln = 999;
+      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, (i + 1) * DT);
+      most = Math.max(most, state.bullets.filter((b) => !b.friendly).length);
+      shots += state.events.filter((ev) => ev.type === 'enemyShoot').length;
+    }
+    expect(shots).toBeGreaterThan(10); // continua atacando
+    expect(most).toBeLessThanOrEqual(AIR_BUDGET);
+  });
+});
+
 describe('platformSim — modo BOSS (A Música)', () => {
   it('arena única: sem inimigos comuns, kit completo, vida do chefe proporcional à música e jogador preso à tela', () => {
     const tl = beatTimeline(20, 0.5, { drummer: { intensity: 0.7 } });
@@ -1332,6 +1359,9 @@ describe('platformSim — modo BOSS: movesets do chefe guiados pelo canal', () =
   }
   const collect = (state: PlatformState, t: number, out: Strike[]): void => {
     for (const ev of state.events) {
+      // a versão dupla (duas colunas ou duas cordas) dispara dois avisos no mesmo passo: é UM golpe
+      const last = out[out.length - 1];
+      if (last && ev.type === 'bossStrike' && last.cls === ev.cls && last.t === t) continue;
       if (ev.type === 'bossStrike') out.push({ cls: ev.cls, kind: ev.kind, t });
       else if (ev.type === 'slam' && ev.cls === 'drummer' && ev.radius !== 150) out.push({ cls: 'drummer', kind: 'shock', t });
     }
@@ -1523,6 +1553,89 @@ describe('platformSim — modo BOSS: movesets do chefe guiados pelo canal', () =
     for (const c of CHANNEL_IDS) {
       expect(moves.some((s) => s.cls === c)).toBe(true);
     }
+  });
+
+  it('toca em frases: depois de alguns golpes o chefe respira por uns tempos e volta numa batida', () => {
+    const tl = beatTimeline(20, 0.5, { drummer: { intensity: 0.9 }, basser: { intensity: 0.9 }, guiter: { intensity: 0.9 } });
+    const state = bossState(tl);
+    state.player.invuln = 999;
+    const strikes: Strike[] = [];
+    let t = 0;
+    for (let i = 0; i < 18 * 60; i++) {
+      t += DT;
+      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+      collect(state, t, strikes);
+    }
+    const gaps = strikes.slice(1).map((s, i) => s.t - strikes[i]!.t);
+    const phrase = BOSS_TUNING.phrase.ataque;
+    const long = gaps.filter((g) => g >= phrase.rest * 0.5 - 0.05);
+    expect(long.length).toBeGreaterThanOrEqual(2);
+    // nunca mais que uma frase inteira sem respiro
+    let run = 0;
+    for (const g of gaps) {
+      run = g >= phrase.rest * 0.5 - 0.05 ? 0 : run + 1;
+      expect(run).toBeLessThan(phrase.moves);
+    }
+    for (const s of strikes) expect(Math.abs(s.t - Math.round(s.t * 2) / 2)).toBeLessThan(0.03);
+  });
+
+  it('versão dupla (ataque/clímax): duas colunas ou duas cordas, sempre com vão para o jogador entre elas', () => {
+    for (const cls of ['basser', 'guiter'] as const) {
+      const state = bossState(beatTimeline(20, 0.5, { [cls]: { intensity: 1 } }));
+      state.player.invuln = 999;
+      let pairs = 0;
+      let t = 0;
+      for (let i = 0; i < 18 * 60; i++) {
+        t += DT;
+        stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+        const h = state.bossHazards.filter((z) => !z.live);
+        if (h.length < 2) continue;
+        pairs++;
+        const free =
+          cls === 'basser'
+            ? Math.abs(h[0]!.x - h[1]!.x) - h[0]!.hw - h[1]!.hw
+            : Math.abs(h[0]!.y - h[1]!.y) - h[0]!.hh - h[1]!.hh;
+        expect(free).toBeGreaterThan(cls === 'basser' ? 60 : 80);
+      }
+      expect(pairs, cls).toBeGreaterThan(0);
+    }
+  });
+
+  it('teclas do Piano aterrissam nas notas (a queda faz parte do aviso)', () => {
+    const state = bossState(beatTimeline(10, 0.5, { piano: { intensity: 0.8 } }));
+    state.player.invuln = 999;
+    const lands: number[] = [];
+    let t = 0;
+    for (let i = 0; i < 8 * 60; i++) {
+      t += DT;
+      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+      if (state.events.some((ev) => ev.type === 'slam' && ev.cls === 'piano')) lands.push(t);
+    }
+    expect(lands.length).toBeGreaterThan(4);
+    // 120 BPM: a primeira tecla cai na batida e as seguintes em subdivisões de 1/8 de segundo
+    for (const at of lands) expect(Math.abs(at - Math.round(at * 8) / 8)).toBeLessThan(0.035);
+  });
+
+  it('pulo da música (aba congelada) desmarca avisos em vez de disparar fora da batida', () => {
+    const state = bossState(beatTimeline(20, 0.5, { basser: { intensity: 0.9 } }));
+    state.player.invuln = 999;
+    let t = 0;
+    while (state.bossHazards.length === 0) {
+      t += DT;
+      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+    }
+    resyncMusic(state);
+    expect(state.bossHazards).toHaveLength(0);
+    expect(state.boss!.act).toBeNull();
+    t += 3.21;
+    const strikes: Strike[] = [];
+    for (let i = 0; i < 240; i++) {
+      t += DT;
+      stepPlatform(state, DT, EMPTY_PLATFORM_INPUT, t);
+      collect(state, t, strikes);
+    }
+    expect(strikes.length).toBeGreaterThan(0);
+    for (const s of strikes) expect(Math.abs(s.t - Math.round(s.t * 2) / 2)).toBeLessThan(0.03);
   });
 
   it('canal calado não ataca nem com um transiente solto (onset sem o canal estar tocando)', () => {
@@ -1870,7 +1983,9 @@ describe('platformSim — modo BOSS: movesets do chefe guiados pelo canal', () =
     let guard = 0;
     while (guard++ < 420) {
       tt += DT;
-      const orb = cut.bossHazards.find((h) => h.kind === 'orb' && h.live);
+      // o mais próximo, como um jogador faria (as vozes do acorde chegam em ritmos diferentes)
+      const dist = (h: { x: number; y: number }) => Math.hypot(h.x - cut.player.x, h.y - (cut.player.y - 21));
+      const orb = cut.bossHazards.filter((h) => h.kind === 'orb' && h.live).sort((a, b) => dist(a) - dist(b))[0];
       if (orb && Math.hypot(orb.x - cut.player.x, orb.y - (cut.player.y - 21)) <= 80) {
         stepPlatform(cut, DT, inp({ shoot: true, aimX: orb.x, aimY: orb.y }), tt);
         if (cut.events.some((ev) => ev.type === 'hit' && ev.cls === 'vox')) {

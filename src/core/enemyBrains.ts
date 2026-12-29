@@ -116,16 +116,15 @@ export interface UpcomingBeatView {
   strength: number;
 }
 
+function beatView(upcoming: readonly UpcomingBeatView[], i: number, beatSeq: number): BeatView {
+  const u = upcoming[i]!;
+  const next = upcoming[i + 1];
+  return { in: u.in, strength: u.strength, gap: next ? next.in - u.in : Infinity, ordinal: beatSeq + i + 1 };
+}
+
+/** Todas as batidas à frente vistas pela IA (testes e depuração; o jogo lê uma por vez). */
 export function beatViews(upcoming: readonly UpcomingBeatView[], beatSeq: number): BeatView[] {
-  return upcoming.map((u, i) => {
-    const next = upcoming[i + 1];
-    return {
-      in: u.in,
-      strength: u.strength,
-      gap: next ? next.in - u.in : Infinity,
-      ordinal: beatSeq + i + 1,
-    };
-  });
+  return upcoming.map((_, i) => beatView(upcoming, i, beatSeq));
 }
 
 /** A batida comporta este golpe? (leve: sempre; médio: não-rápida; pesado: forte e não-rápida) */
@@ -162,13 +161,13 @@ export function pickBeatForMove(
   const lo = lead - 1e-6;
   const hi = lead + BEAT.leadSlack;
   const weight = MOVE_WEIGHT[desired];
-  const views = beatViews(upcoming, beatSeq);
 
   let first: BeatView | null = null;
   let firstStrong: BeatView | null = null;
   let strongSoon = false;
-  for (const bv of views) {
-    if (bv.in < lo) continue;
+  for (let i = 0; i < upcoming.length; i++) {
+    if (upcoming[i]!.in < lo) continue;
+    const bv = beatView(upcoming, i, beatSeq);
     if (bv.in <= hi) {
       if (!first) first = bv;
       if (beatFits(desired, bv)) {

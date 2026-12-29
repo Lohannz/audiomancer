@@ -33,12 +33,12 @@ export class Input {
   private jumpQueued = false;
   private shiftQueued = false;
   private blastQueued = false;
-  private canvas: HTMLCanvasElement;
+  /** Fora da partida as teclas pertencem à página (botões, controles de volume). */
+  active = false;
   onPause?: () => void;
   onAnyGesture?: () => void;
 
   constructor(canvas: HTMLCanvasElement) {
-    this.canvas = canvas;
     // captura (true): recebe a tecla antes de qualquer elemento que pare a propagação
     window.addEventListener(
       'keydown',
@@ -48,6 +48,7 @@ export class Input {
           this.onPause?.();
           return;
         }
+        if (!this.active) return;
         const firstPress = !this.keys.has(code);
         // repeat só é ignorado quando a tecla já estava registrada (robusto contra
         // ambientes que marcam modificadores como repeat logo no primeiro keydown)

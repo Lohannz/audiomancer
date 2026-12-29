@@ -1,13 +1,13 @@
 /**
  * Separação de instrumentos no navegador (Web Worker): Demucs v4 htdemucs_6s
- * (drums, bass, other, vocals, guitar, piano) via ONNX Runtime Web, em WebGPU
- * ou, quando o jogador pede, na CPU (WASM).
+ * (drums, bass, other, vocals, guitar, piano) via ONNX Runtime Web, em WebGPU ou,
+ * se a GPU falhar, na CPU (WASM).
  *
  * - Modelo: export ONNX público do projeto ChordWave (MIT), espelhado no Hugging Face;
- *   baixado uma vez (~116 MB) e guardado no Cache Storage - o áudio NUNCA sai da máquina.
+ *   baixado uma vez (~116 MB) e guardado no Cache Storage — o áudio NUNCA sai da máquina.
  * - DSP (STFT/iSTFT do ramo espectral): src/ml/demucsDsp.ts + src/ml/fft.ts, de ChordWave (MIT).
- * - Saída: um stem mono por instrumento a 44,1 kHz; defeitos duros (NaN, mudo,
- *   buraco, duração errada) viram erro; resíduo/clipping só geram avisos.
+ * - Saída: um stem mono por instrumento a 44,1 kHz, conferido (stemCheck.ts) antes de voltar.
+ *   Saída inválida vira erro; quem decide repetir ou trocar de backend é o demucsClient.ts.
  */
 import * as ort from 'onnxruntime-web/webgpu';
 import { createDemucsDsp, DEMUCS_SEGMENT_SAMPLES, DEMUCS_SPEC_BINS, DEMUCS_SPEC_FRAMES } from './demucsDsp';
@@ -85,26 +85,18 @@ async function downloadModel(onProgress: (v: number) => void): Promise<Uint8Arra
   };
   try {
     const res = await fetch(DEMUCS_MODEL_URL, { signal: abort.signal });
-    if (!res.ok) throw new Error(`falha ao baixar o modelo de IA (${res.status})`);
+    if (!res.ok || !res.body) throw new Error(`falha ao baixar o modelo de IA (${res.status})`);
     // escreve direto no destino: juntar pedaços depois dobraria os 116 MB na memória
     const bytes = new Uint8Array(DEMUCS_MODEL_BYTES);
     let loaded = 0;
-    if (res.body) {
-      const reader = res.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        alive();
-        if (loaded + value.length > bytes.length) throw new Error('o modelo de IA veio com tamanho inesperado');
-        bytes.set(value, loaded);
-        loaded += value.length;
-        onProgress(loaded / DEMUCS_MODEL_BYTES);
-      }
-    } else {
-      const all = new Uint8Array(await res.arrayBuffer());
-      if (all.length > bytes.length) throw new Error('o modelo de IA veio com tamanho inesperado');
-      bytes.set(all, 0);
-      loaded = all.length;
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      alive();
+      if (loaded + value.length > bytes.length) throw new Error('o modelo de IA veio com tamanho inesperado');
+      bytes.set(value, loaded);
+      loaded += value.length;
       onProgress(loaded / DEMUCS_MODEL_BYTES);
     }
     if (loaded !== DEMUCS_MODEL_BYTES) throw new Error('o download do modelo de IA veio incompleto');
@@ -142,31 +134,18 @@ async function fetchModelBytes(onProgress: (v: number) => void): Promise<Uint8Ar
   throw lastError instanceof Error ? lastError : new Error('falha ao baixar o modelo de IA');
 }
 
-async function hasWebGpuAdapter(): Promise<boolean> {
-  const nav = navigator as Navigator & { gpu?: { requestAdapter?: () => Promise<unknown | null> } };
-  if (!nav.gpu || typeof nav.gpu.requestAdapter !== 'function') return false;
-  try {
-    return !!(await nav.gpu.requestAdapter());
-  } catch {
-    return false;
-  }
-}
-
 async function createSession(backend: DemucsBackend): Promise<ort.InferenceSession> {
-  if (backend === 'webgpu' && !(await hasWebGpuAdapter())) {
-    throw new Error('WebGPU não está disponível neste navegador');
-  }
   // wasm + glue do ONNX Runtime servidos pela própria origem (public/ort)
   ort.env.wasm.wasmPaths = {
     mjs: '/ort/ort-wasm-simd-threaded.asyncify.mjs',
     wasm: '/ort/ort-wasm-simd-threaded.asyncify.wasm',
   };
-  progress('download', 0, 'Preparando o modelo de IA.');
+  progress('download', 0, 'Preparando o modelo de IA…');
   const totalMb = Math.round(DEMUCS_MODEL_BYTES / 1e6);
   const bytes = await fetchModelBytes((v) =>
-    progress('download', v, `Baixando o modelo Demucs (${Math.round(v * totalMb)} / ${totalMb} MB - só na primeira vez).`),
+    progress('download', v, `Baixando o modelo Demucs (${Math.round(v * totalMb)} / ${totalMb} MB — só na primeira vez)…`),
   );
-  progress('compile', 0.2, backend === 'webgpu' ? 'Compilando o Demucs na GPU.' : 'Preparando o Demucs na CPU.');
+  progress('compile', 0.2, backend === 'webgpu' ? 'Compilando o Demucs na GPU…' : 'Preparando o Demucs na CPU…');
   return ort.InferenceSession.create(bytes, {
     executionProviders: [backend],
     graphOptimizationLevel: backend === 'webgpu' ? 'basic' : 'all',
@@ -198,21 +177,20 @@ async function separate(msg: DemucsInMsg): Promise<void> {
   const session = await createSession(msg.backend);
 
   const n = Math.min(msg.left.length, msg.right.length);
-  const left = msg.left.length === n ? msg.left : msg.left.slice(0, n);
-  const right = msg.right.length === n ? msg.right : msg.right.slice(0, n);
+  // Cópias próprias: se a página mandar o MESMO vetor nos dois canais (música mono), ele chega aqui
+  // ainda compartilhado, e normalizar "os dois" no lugar aplicaria a conta duas vezes.
+  const left = msg.left.slice(0, n);
+  const right = msg.right.slice(0, n);
 
   // normalização por faixa (média/desvio do mono), como demucs/api.py
   const mono = new Float32Array(n);
+  for (let i = 0; i < n; i++) mono[i] = 0.5 * (left[i]! + right[i]!);
   let mean = 0;
-  for (let i = 0; i < n; i++) {
-    const m = 0.5 * (left[i]! + right[i]!);
-    mono[i] = m;
-    mean += m;
-  }
+  for (let i = 0; i < n; i++) mean += (left[i]! + right[i]!) * 0.5;
   mean /= Math.max(1, n);
   let sq = 0;
   for (let i = 0; i < n; i++) {
-    const d = mono[i]! - mean;
+    const d = (left[i]! + right[i]!) * 0.5 - mean;
     sq += d * d;
   }
   const std = Math.sqrt(sq / Math.max(1, n - 1)) + 1e-8;
@@ -238,7 +216,7 @@ async function separate(msg: DemucsInMsg): Promise<void> {
     const spent = performance.now() - runStart;
     const eta = idx > 0 ? ` · faltam ~${fmtLeft((spent / idx) * (offsets.length - idx))}` : '';
     const where = msg.backend === 'wasm' ? ' na CPU (mais lento)' : '';
-    progress('separate', idx / offsets.length, `Separando instrumentos${where}. ${idx + 1}/${offsets.length}${eta}`);
+    progress('separate', idx / offsets.length, `Separando instrumentos${where}… ${idx + 1}/${offsets.length}${eta}`);
     const length = Math.min(n - offset, L);
     const lead = (L - length) >> 1;
     const start = offset - lead;
@@ -282,7 +260,7 @@ async function separate(msg: DemucsInMsg): Promise<void> {
   }
 
   // desnormaliza só pelo desvio. Somar a média (o DC da faixa) em cada um dos 6 stems, como faz a
-  // referência em Python, deixaria seis vezes o DC original na soma.
+  // referência em Python, deixaria seis vezes o DC original na soma
   for (let s = 0; s < DEMUCS_MODEL_KEYS.length; s++) {
     const src = stemsMono[s]!;
     for (let i = 0; i < n; i++) {
@@ -299,10 +277,11 @@ async function separate(msg: DemucsInMsg): Promise<void> {
     guitar: stemsMono[4]!,
     piano: stemsMono[5]!,
   };
-  progress('separate', 1, 'Conferindo o resultado.');
+  progress('separate', 1, 'Conferindo o resultado…');
   for (let i = 0; i < n; i++) mono[i] = mono[i]! - mean;
   const health = checkStems(mono, stems);
   if (!health.ok) throw new Error(health.reason ?? 'saída inválida');
+  if (health.warning) console.warn('Demucs: resultado aceito com ressalva:', health.warning);
 
   const transfer = [
     stems.drums.buffer,
@@ -318,8 +297,7 @@ async function separate(msg: DemucsInMsg): Promise<void> {
       stems,
       sampleRate: DEMUCS_SR,
       elapsedMs: Math.round(performance.now() - t0),
-      residualDb: Number.isFinite(health.residualDb) ? Math.round(health.residualDb * 10) / 10 : health.residualDb,
-      warnings: health.warnings,
+      residualDb: Math.round(health.residualDb * 10) / 10,
     },
     transfer as Transferable[],
   );

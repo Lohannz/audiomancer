@@ -94,7 +94,8 @@ function noveltyCurve(x: Float32Array, sr: number, hop: number, profile: OnsetPr
     const start = (i - LEAD_IN) * hop - FFT_N / 2; // janela CENTRADA no frame: sem viés de tempo
     let any = 0;
     for (let j = 0; j < FFT_N; j++) {
-      const s = x[start + j] ?? 0;
+      const at = start + j;
+      const s = at >= 0 && at < x.length ? x[at]! : 0; // ler fora do vetor sai do caminho rápido
       any += s * s;
       buf[j] = s * win[j]!;
     }

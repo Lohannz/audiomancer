@@ -1,92 +1,81 @@
 import { describe, expect, it } from 'vitest';
-import { allFinite, checkStems, STEM_LIMITS } from '../src/ml/stemCheck';
-import { DEMUCS_STEM_KEYS, type DemucsStemKey, type DemucsStems } from '../src/ml/demucsTypes';
+import { DEMUCS_STEM_KEYS, type DemucsStems } from '../src/ml/demucsTypes';
+import { allFinite, checkStems } from '../src/ml/stemCheck';
 
-const KEYS: readonly DemucsStemKey[] = ['drums', 'bass', 'other', 'vocals', 'guitar', 'piano'];
+const N = 8000;
 
-function stemsFrom(fn: (key: DemucsStemKey, i: number, n: number) => number, n = 100): DemucsStems {
-  const out = {} as Record<DemucsStemKey, Float32Array>;
-  for (const k of KEYS) {
-    const a = new Float32Array(n);
-    for (let i = 0; i < n; i++) a[i] = fn(k, i, n);
-    out[k] = a;
-  }
-  return out;
+/** Seis senoides diferentes; a música é a soma delas. */
+function healthy(gain = 0.1): { mix: Float32Array; stems: DemucsStems } {
+  const mix = new Float32Array(N);
+  const stems = {} as DemucsStems;
+  DEMUCS_STEM_KEYS.forEach((k, j) => {
+    const s = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      s[i] = gain * Math.sin(i * 0.01 * (j + 1));
+      mix[i] = mix[i]! + s[i]!;
+    }
+    stems[k] = s;
+  });
+  return { mix, stems };
 }
 
-function mixFrom(fn: (i: number, n: number) => number, n = 100): Float32Array {
-  const a = new Float32Array(n);
-  for (let i = 0; i < n; i++) a[i] = fn(i, n);
-  return a;
-}
-
-describe('stemCheck — diagnóstico da saída do Demucs', () => {
-  it('allFinite detecta NaN e Inf', () => {
-    expect(allFinite(new Float32Array([0, 1, -2]))).toBe(true);
-    expect(allFinite(new Float32Array([0, NaN]))).toBe(false);
-    expect(allFinite(new Float32Array([Infinity]))).toBe(false);
+describe('conferência da saída do Demucs', () => {
+  it('aceita stems que somam de volta a música, inclusive com instrumentos mudos', () => {
+    const { mix, stems } = healthy();
+    expect(checkStems(mix, stems).ok).toBe(true);
+    expect(checkStems(mix, stems).residualDb).toBeLessThan(-60);
+    const piano = stems.piano;
+    stems.piano = new Float32Array(N);
+    for (let i = 0; i < N; i++) mix[i] = mix[i]! - piano[i]!;
+    expect(checkStems(mix, stems).ok).toBe(true);
   });
 
-  it('stems que somam a música: ok, sem avisos, resíduo baixo', () => {
-    const mix = mixFrom((i) => Math.sin(i * 0.3) * 0.5);
-    const stems = stemsFrom((_k, i) => Math.sin(i * 0.3) * 0.5 / KEYS.length);
+  it('recusa um único NaN ou infinito no meio do stem', () => {
+    for (const bad of [NaN, Infinity, -Infinity]) {
+      const { mix, stems } = healthy();
+      stems.vocals[4321] = bad;
+      expect(allFinite(stems.vocals)).toBe(false);
+      expect(checkStems(mix, stems)).toMatchObject({ ok: false, reason: 'o stem vocals veio com valores inválidos' });
+    }
+  });
+
+  it('recusa saída toda muda, com duração errada ou que não tem nada a ver com a música', () => {
+    const mute = healthy();
+    for (const k of DEMUCS_STEM_KEYS) mute.stems[k] = new Float32Array(N);
+    expect(checkStems(mute.mix, mute.stems).reason).toMatch(/mudos/);
+
+    const noise = healthy();
+    for (let i = 0; i < N; i++) noise.stems.drums[i] = i % 2 ? 9 : -9;
+    expect(checkStems(noise.mix, noise.stems).reason).toMatch(/soma/);
+
+    const short = healthy();
+    short.stems.guitar = new Float32Array(N / 2);
+    expect(checkStems(short.mix, short.stems).reason).toMatch(/duração/);
+  });
+
+  it('resultado só estranho é aceito com aviso: recusar custaria os instrumentos ao jogador', () => {
+    const { mix, stems } = healthy();
+    for (let i = 0; i < N; i++) stems.bass[i] = stems.bass[i]! + 0.25 * Math.cos(i * 0.37);
     const h = checkStems(mix, stems);
-    expect(h.ok).toBe(true);
-    expect(h.reason).toBeNull();
-    expect(h.warnings).toEqual([]);
-    expect(h.residualDb).toBeLessThan(-20);
+    expect(h.residualDb).toBeGreaterThan(-2);
+    expect(h).toMatchObject({ ok: true, reason: null });
+    expect(h.warning).toMatch(/soma/);
   });
 
-  it('falhas duras: stem ausente, duração errada, NaN, todos mudos', () => {
-    const mix = mixFrom(() => 0.1);
-    const good = stemsFrom(() => 0.01);
-    const missing = { ...good } as Partial<DemucsStems>;
-    delete missing.piano;
-    expect(checkStems(mix, missing).ok).toBe(false);
-    expect(checkStems(mix, missing).reason).toContain('piano');
-
-    const wrongLen = stemsFrom(() => 0.01, 20);
-    expect(checkStems(mix, wrongLen).ok).toBe(false);
-
-    const nan = stemsFrom(() => 0.01);
-    nan.bass[5] = NaN;
-    expect(checkStems(mix, nan).ok).toBe(false);
-    expect(checkStems(mix, nan).reason).toContain('bass');
-
-    const silent = stemsFrom(() => 0);
-    expect(checkStems(mix, silent).ok).toBe(false);
-    expect(checkStems(mix, silent).reason).toContain('mudos');
+  it('avisa de um trecho que voltou zerado no meio de uma música boa', () => {
+    const n = 44100 * 6;
+    const mix = new Float32Array(n);
+    for (let i = 0; i < n; i++) mix[i] = 0.3 * Math.sin(i * 0.05);
+    const stems = {} as DemucsStems;
+    for (const k of DEMUCS_STEM_KEYS) stems[k] = new Float32Array(n);
+    stems.other = mix.slice();
+    expect(checkStems(mix, stems)).toMatchObject({ ok: true, warning: null });
+    stems.other.fill(0, 44100 * 2, 44100 * 4);
+    expect(checkStems(mix, stems).warning).toMatch(/voltaram mudos/);
   });
 
-  it('buraco de 1 s zerado nos stems é falha dura', () => {
-    const n = 88200;
-    const mix = mixFrom(() => 0.5, n);
-    // stems só na segunda metade: o primeiro bloco de ~1 s some
-    const stems = stemsFrom((k, i) => (i >= 44100 ? 0.5 / KEYS.length : 0), n);
-    const h = checkStems(mix, stems);
-    expect(h.ok).toBe(false);
-    expect(h.reason).toMatch(/mudo/);
-  });
-
-  it('música muda: tudo zero é resposta certa (ok, resíduo -Infinity)', () => {
-    const h = checkStems(new Float32Array(100), stemsFrom(() => 0));
-    expect(h.ok).toBe(true);
-    expect(h.residualDb).toBe(-Infinity);
-  });
-
-  it('resíduo alto e saturação são avisos (não invalidam a saída)', () => {
-    const mix = mixFrom((i) => Math.sin(i * 0.5) * 0.5);
-    // stems de "outra música" → soma não bate, mas ok deve continuar true
-    const mismatch = stemsFrom((_k, i) => Math.cos(i * 0.7) * 0.4);
-    const h1 = checkStems(mix, mismatch);
-    expect(h1.ok).toBe(true);
-    expect(h1.residualDb).toBeGreaterThan(STEM_LIMITS.residualDb);
-    expect(h1.warnings.some((w) => w.includes('não bate'))).toBe(true);
-
-    const hot = stemsFrom((k, i) => (k === 'drums' ? 2 : 0.01 * Math.sin(i)));
-    const h2 = checkStems(mix, hot);
-    expect(h2.ok).toBe(true);
-    expect(h2.peak).toBeGreaterThan(1);
-    expect(h2.warnings.some((w) => w.includes('saturada') || w.includes('±1'))).toBe(true);
+  it('música muda é aceita (não há o que separar)', () => {
+    const { stems } = healthy(0);
+    expect(checkStems(new Float32Array(N), stems).ok).toBe(true);
   });
 });

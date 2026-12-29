@@ -1,4 +1,4 @@
-﻿import { frameAt, sectionAt, signatureOf } from './analysis';
+import { frameAt, sectionAt, signatureOf } from './analysis';
 import { ENEMIES, ENEMY_ORDER } from './enemies';
 import {
   ABILITIES,
@@ -12,12 +12,16 @@ import {
   type WorldDef,
 } from './platformWorld';
 import { chooseMoveAI, pickBeatForMove, type BrainView } from './enemyBrains';
-import { MOVESET, MOVE_LEAD, type EnemyMove, type PathTuning } from './movesetConfig';
+import { AIR_BUDGET, MOVE_SHOTS, MOVESET, MOVE_LEAD, type EnemyMove, type PathTuning } from './movesetConfig';
 import { createBossMotion, primeBossMotion, stepBossMotion, type BossMotion } from './bossMotion';
+import type { Beat } from './onsets';
+import { RhythmReader, beatPeriod, beatsOf, firstAfter, noteRun, subdivision, type RhythmStep } from './rhythm';
 import { createRng, pickWeighted, randRange } from './rng';
 import { CHANNEL_IDS, type ChannelId, type Frame, type InputState, type SectionLabel, type Timeline } from './types';
 
 export type { EnemyMove } from './movesetConfig';
+export type { Beat } from './onsets';
+export { beatsOf, type UpcomingBeat } from './rhythm';
 
 // ---------- físico do jogador ----------
 export const P_GRAVITY = 2100;
@@ -424,6 +428,12 @@ export interface PBoss {
   lastAttack: Record<ChannelId, number>;
   /** Próxima batida (tempo da música, s) em que cada instrumento pode voltar a atacar (pula 1–2 batidas próprias). */
   nextBeatAt: Record<ChannelId, number>;
+  /** Quantos golpes cada instrumento já deu (alterna as variações das fases intensas). */
+  moveCount: Record<ChannelId, number>;
+  /** Golpes que faltam nesta frase; ao zerar, o chefe respira por alguns tempos. */
+  phraseLeft: number;
+  /** Respiro entre frases (s): janela limpa para o jogador atacar. */
+  rest: number;
   /** Golpe atual (aviso até a batida + recuperação), ou null se o chefe está livre. */
   act: PBossAct | null;
   /** IA de movimento do corpo (analisa os envelopes do RMS: deriva, arcos, figura-8, investida, mergulho). */
@@ -596,49 +606,8 @@ export function playerBox(p: PPlayer): { x0: number; x1: number; y0: number; y1:
 
 // ---------- batidas (onsets) de cada canal ----------
 
-export interface Beat {
-  /** Tempo absoluto na música (s). */
-  t: number;
-  /** Força do onset (0..1). */
-  strength: number;
-}
-
-const BEAT_CACHE = new WeakMap<Timeline, Record<ChannelId, Beat[]>>();
-
-/** Picos de onset de cada canal (a análise já entrega um pulso de 1 frame por pico). */
-export function beatsOf(timeline: Timeline, c: ChannelId): Beat[] {
-  let cache = BEAT_CACHE.get(timeline);
-  if (!cache) {
-    cache = { drummer: [], basser: [], guiter: [], synth: [], vox: [], piano: [] };
-    const frames = timeline.frames;
-    const fps = timeline.fps;
-    for (const ch of CHANNEL_IDS) {
-      const arr: Beat[] = [];
-      for (let i = 0; i < frames.length; i++) {
-        const v = frames[i]!.onset[ch];
-        if (v > 0.24) arr.push({ t: i / fps, strength: v });
-      }
-      cache[ch] = arr;
-    }
-    BEAT_CACHE.set(timeline, cache);
-  }
-  return cache[c];
-}
-
-export interface UpcomingBeat {
-  beat: Beat;
-  /** Quanto falta (s) a partir de agora, já considerando a volta do loop. */
-  in: number;
-}
-
-interface RhythmStep {
-  /** Batidas que tocaram neste passo, por canal. */
-  fresh: Record<ChannelId, Beat[]>;
-  /** Próximas batidas do trecho em ordem (inclui o loop seguinte), até ~4 s à frente. */
-  upcoming: Record<ChannelId, UpcomingBeat[]>;
-}
-
-const BEAT_LOOKAHEAD = 4;
+/** Horizonte das próximas batidas (s): cobre o golpe pesado que espera uma batida forte. */
+const BEAT_LOOKAHEAD = 2.2;
 
 /** Metrônomo do modo teste: um pulso a cada 0,5 s (120 BPM). */
 const LAB_BEAT = 0.5;
@@ -686,52 +655,34 @@ function labBeatsOf(timeline: Timeline, c: ChannelId): Beat[] {
   return out;
 }
 
+const RHYTHM = new RhythmReader();
+
+/**
+ * Batidas deste passo. A música INTEIRA é o relógio do mundo: elas vêm do ponto em que a
+ * faixa está tocando, não do trecho temático da sala. O resultado é reaproveitado no passo seguinte.
+ */
 function rhythmFor(state: PlatformState, prev: number, now: number): RhythmStep {
-  // A música INTEIRA é o relógio do mundo: as batidas vêm do ponto em que a faixa
-  // está tocando agora, não do trecho temático da sala.
-  const s = 0;
-  const e = state.timeline.duration;
-  const fresh: Record<ChannelId, Beat[]> = { drummer: [], basser: [], guiter: [], synth: [], vox: [], piano: [] };
-  const upcoming: Record<ChannelId, UpcomingBeat[]> = {
-    drummer: [],
-    basser: [],
-    guiter: [],
-    synth: [],
-    vox: [],
-    piano: [],
-  };
-  const wrap = now < prev - 1e-6;
-  for (const c of CHANNEL_IDS) {
-    const beats =
-      state.sandbox && state.sandboxMetronome && state.sandboxClass === c
-        ? labBeatsOf(state.timeline, c)
-        : beatsOf(state.timeline, c);
-    const inside: Beat[] = [];
-    for (const b of beats) {
-      if (b.t < s - 1e-6 || b.t >= e - 1e-4) continue;
-      inside.push(b);
-      const hit = wrap
-        ? b.t > prev + 1e-6 || b.t <= now + 1e-6
-        : b.t > prev + 1e-6 && b.t <= now + 1e-6;
-      if (hit) fresh[c]!.push(b);
-    }
-    // próximas batidas: resto deste ciclo + começo do próximo (a música toca em loop)
-    const list = upcoming[c]!;
-    for (const b of inside) {
-      const d = b.t - now;
-      if (d > 1e-6 && d <= BEAT_LOOKAHEAD) list.push({ beat: b, in: d });
-    }
-    const loopNow = clamp(now, s, e);
-    const cycle = Math.max(0, loopNow - s);
-    const loopLen = Math.max(0, e - s);
-    const rest = loopLen - cycle;
-    for (const b of inside) {
-      const d = rest + (b.t - s);
-      if (d > BEAT_LOOKAHEAD) break;
-      list.push({ beat: b, in: d });
-    }
+  const lab = state.sandbox && state.sandboxMetronome ? state.sandboxClass : null;
+  return RHYTHM.read(
+    (c) => (c === lab ? labBeatsOf(state.timeline, c) : beatsOf(state.timeline, c)),
+    state.timeline.duration,
+    prev,
+    now,
+    BEAT_LOOKAHEAD,
+  );
+}
+
+/**
+ * A música pulou (aba congelada, som travado): o que estava marcado para uma batida que já
+ * passou é desmarcado, e cada um remarca na próxima batida de verdade.
+ */
+export function resyncMusic(state: PlatformState): void {
+  for (const e of state.enemies) if (e.act === 'windup') cancelWindup(e);
+  state.pending = [];
+  if (state.boss) {
+    state.bossHazards = state.bossHazards.filter((h) => h.live);
+    state.boss.act = null;
   }
-  return { fresh, upcoming };
 }
 
 // ---------- colisão ----------
@@ -1503,6 +1454,7 @@ interface MoveCtx {
   dt: number;
   t: number;
   frame: Frame;
+  rhythm: RhythmStep;
 }
 
 /** Antecedência do telegrafo (windup) de cada golpe, em segundos antes da batida. */
@@ -1525,6 +1477,34 @@ function brainView(e: PEnemy, p: PPlayer, seq: number): BrainView {
     playerAir: !p.onGround,
     lastMove: e.lastMove,
   };
+}
+
+/** Desiste do golpe avisado e devolve o passo da frase: a próxima batida tenta o mesmo golpe. */
+function cancelWindup(e: PEnemy): void {
+  e.act = 'idle';
+  e.move = null;
+  e.actT = 0;
+  e.charge = 0;
+  e.moveSeq = Math.max(0, e.moveSeq - 1);
+}
+
+/**
+ * Tempo de voo (s) de um golpe aéreo: se houver uma batida do canal na faixa [lo, hi], o
+ * impacto cai nela. Sem isso só a decolagem era musical e o estrondo soava solto.
+ */
+function landOnBeat(ctx: MoveCtx, c: ChannelId, normal: number, lo: number, hi: number): number {
+  let best = normal;
+  let bestDist = Infinity;
+  for (const u of ctx.rhythm.upcoming[c]) {
+    if (u.in < lo) continue;
+    if (u.in > hi) break;
+    const d = Math.abs(u.in - normal);
+    if (d < bestDist) {
+      bestDist = d;
+      best = u.in;
+    }
+  }
+  return best;
 }
 
 function setRecover(e: PEnemy, dur: number): void {
@@ -1621,8 +1601,10 @@ function fireMove(ctx: MoveCtx, e: PEnemy): void {
       // Drummer (3º ataque): salta mirando o jogador, mas pousa sempre no mesmo piso
       // (o alvo é limitado à beirada se o jogador estiver do outro lado de um vão)
       const tx = slamJumpTargetX(state, e);
-      e.airVx = clamp((tx - e.x) * 0.7, -430, 430); // airVx decai ~exp(-0.7t) → pousa em tx
-      e.vy = -660;
+      const airT = landOnBeat(ctx, 'drummer', 0.63, 0.48, 0.8);
+      // airVx decai exp(-0,7t): divide pela distância que 1 px/s percorre no voo para pousar em tx
+      e.airVx = clamp(((tx - e.x) * 0.7) / (1 - Math.exp(-0.7 * airT)), -620, 620);
+      e.vy = (-P_GRAVITY * airT) / 2;
       e.grounded = false;
       e.slamPending = true;
       setStrike(e, 'slamJump', 1.2);
@@ -1696,7 +1678,7 @@ function fireMove(ctx: MoveCtx, e: PEnemy): void {
         spawnSlam(state, e);
         break;
       }
-      const T = clamp(dy / 680, 0.2, 0.62);
+      const T = landOnBeat(ctx, 'basser', clamp(dy / 680, 0.2, 0.62), Math.max(0.2, dy / 860), 0.7);
       e.flying = false;
       e.grounded = false;
       e.vy = dy / T;
@@ -1910,7 +1892,8 @@ function fireMove(ctx: MoveCtx, e: PEnemy): void {
       // Em coordenadas de tela (y para baixo), "para cima" é diminuir o ângulo quando mira à direita.
       const upSign = Math.cos(base) >= 0 ? -1 : 1;
       const mags = e.elite ? [0, 0.13, 0.26, 0.39, 0.52, 0.65, 0.78] : [0, 0.15, 0.3, 0.45, 0.6];
-      // ARPEJO EM ESCADA: as notas saem uma a cada 60 ms (não todas de uma vez)
+      // ARPEJO EM ESCADA: uma nota por subdivisão do andamento (~60 ms), não todas de uma vez
+      const step = subdivision(state.timeline, 0.05);
       for (let k = 0; k < mags.length; k++) {
         const a = base + mags[k]! * upSign;
         const sp = 270 + k * 14;
@@ -1924,7 +1907,7 @@ function fireMove(ctx: MoveCtx, e: PEnemy): void {
           damage: 8 * dmgMul,
           cls: 'piano',
           kind: 'note',
-          delay: k * 0.06,
+          delay: k * step,
         });
       }
       state.events.push({ type: 'enemyShoot', x: cx, y: cy, cls: 'piano' });
@@ -1932,6 +1915,14 @@ function fireMove(ctx: MoveCtx, e: PEnemy): void {
       break;
     }
   }
+}
+
+/** Projéteis inimigos no ar, na fila ou prometidos por um aviso em andamento. */
+function airLoad(state: PlatformState): number {
+  let n = state.pending.length;
+  for (const b of state.bullets) if (!b.friendly && b.life > 0) n++;
+  for (const e of state.enemies) if (e.act === 'windup' && e.move) n += MOVE_SHOTS[e.move] ?? 0;
+  return n;
 }
 
 /** Onda de choque do pouso de um slam (Drummer no slamJump; Basser no bassSlam). */
@@ -2017,6 +2008,9 @@ function ledgeScale(room: RoomDef, e: PEnemy, dir: number): number {
   return clamp(Math.abs(edge - e.x) / 48, 0, 1);
 }
 
+/** Antecedência (s) com que o inimigo desperta para a próxima frase do canal. */
+const WAKE_LEAD = 0.55;
+
 function updateEnemies(state: PlatformState, dt: number, frame: Frame, musicTime: number, prevTime: number): void {
   const room = currentRoom(state);
   const barrier = gateBarrier(state, room);
@@ -2030,7 +2024,12 @@ function updateEnemies(state: PlatformState, dt: number, frame: Frame, musicTime
     e.hitFlash = Math.max(0, e.hitFlash - dt);
     e.beatPulse = Math.max(0, e.beatPulse - dt * 5);
     e.intensity = frame.intensity[e.cls];
-    e.active = frame.active[e.cls];
+    // acorda um instante ANTES da frase do instrumento: sem isso a primeira batida dela
+    // nunca teria aviso e passaria em branco
+    const nextUp = rhythm.upcoming[e.cls][0];
+    e.active =
+      frame.active[e.cls] ||
+      (nextUp !== undefined && nextUp.in <= WAKE_LEAD && frameAt(state.timeline, nextUp.beat.t).active[e.cls]);
     const i = e.intensity;
 
     const ex = e.x;
@@ -2038,7 +2037,7 @@ function updateEnemies(state: PlatformState, dt: number, frame: Frame, musicTime
     const dx = p.x - ex;
     const dy = p.y - P_PLAYER_H / 2 - ey;
     const dir = dx >= 0 ? 1 : -1;
-    const ctx: MoveCtx = { state, room, p, dt, t: musicTime, frame };
+    const ctx: MoveCtx = { state, room, p, dt, t: musicTime, frame, rhythm };
 
     // ----- ritmo: timers, batidas e telegrafo (tudo congela se o canal calar) -----
     if (e.active) {
@@ -2094,6 +2093,11 @@ function updateEnemies(state: PlatformState, dt: number, frame: Frame, musicTime
       let windupIn = 0;
       if (e.act === 'idle') {
         const wanted = chooseMoveAI(brainView(e, p, e.moveSeq + 1));
+        const shots = wanted.move === 'rest' ? 0 : (MOVE_SHOTS[wanted.move] ?? 0);
+        if (shots > 0 && airLoad(state) + shots > AIR_BUDGET) {
+          wanted.move = 'rest';
+          wanted.why = 'ar cheio de projéteis';
+        }
         const up = rhythm.upcoming[e.cls]!;
         if (wanted.move === 'rest') {
           // RESPIRO da frase: na próxima batida consome o slot SEM atacar (pausa visível)
@@ -2111,8 +2115,7 @@ function updateEnemies(state: PlatformState, dt: number, frame: Frame, musicTime
         } else {
           // A IA lê a batida: força do onset (pesado espera batida forte) e intervalo
           // até a próxima (batida rápida → alternativa leve). Ver movesetConfig.BEAT.
-          const upcomingViews = up.map((u) => ({ in: u.in, strength: u.beat.strength }));
-          const picked = pickBeatForMove(upcomingViews, e.beatSeq, wanted.move);
+          const picked = pickBeatForMove(up, e.beatSeq, wanted.move);
           if (picked) {
             move = picked.move;
             why = picked.note ? `${wanted.why} · ${picked.note}` : wanted.why;
@@ -2140,6 +2143,9 @@ function updateEnemies(state: PlatformState, dt: number, frame: Frame, musicTime
         e.intent = move;
         e.intentWhy = why;
       }
+    } else if (e.act === 'windup') {
+      // o canal calou no meio do aviso: a batida não vem mais
+      cancelWindup(e);
     }
 
     // ----- locomoção (o CAMINHO de cada classe vem de movesetConfig.ts → path) -----
@@ -2647,6 +2653,7 @@ function decay(state: PlatformState, dt: number): void {
  *    `power = weightIntensity * intensidade + weightAccent * acento`.
  *  - RESPIRO: depois de atacar, o instrumento pula 1 batida própria (golpe forte)
  *    ou 2 (fraco) — o ritmo sai do canal, não de um cooldown fixo.
+ *  - FRASE: a cada 3–6 golpes (conforme a seção) o chefe respira por 2–4 tempos da música.
  *  - UM POR VEZ: enquanto um golpe acontece (aviso + efeito + recuperação curta) o
  *    chefe não começa outro; assim a música densa não vira enxurrada de projéteis.
  * O corpo continua dirigido pela energia (RMS) da faixa — isso é só movimento.
@@ -2666,9 +2673,9 @@ export const BOSS_TUNING = {
   // (movimento do corpo: ver BOSS_MOTION em bossMotion.ts — IA guiada por envelopes do RMS)
   // --- ritmo dos golpes (v5): o chefe ataca NAS BATIDAS reais de cada canal ---
   /** Aviso mínimo antes da batida (s): tempo de ler o telegrafo e se preparar. */
-  minLead: 0.34,
+  minLead: 0.4,
   /** O chefe só marca golpe para batidas do canal dentro deste horizonte (s). */
-  maxLead: 0.95,
+  maxLead: 1.1,
   /** Força (0..1) a partir da qual o instrumento só pula 1 batida própria depois de atacar; abaixo, pula 2. */
   strongPower: 0.55,
   /** Fila de escolha entre instrumentos prontos: peso da intensidade do canal (o resto é o tempo de espera). */
@@ -2678,6 +2685,18 @@ export const BOSS_TUNING = {
   queueAccentMix: 0.6,
   /** Teto do tempo de espera (s) que entra na fila. */
   queueWaitCap: 4,
+  /**
+   * Frases: depois de `moves` golpes o chefe respira por `rest` tempos da música. É o que
+   * separa "a música toca o chefe" de "o chefe ataca sempre que dá".
+   */
+  phrase: {
+    respiro: { moves: 3, rest: 4 },
+    pulso: { moves: 4, rest: 3 },
+    ataque: { moves: 5, rest: 2 },
+    climax: { moves: 6, rest: 2 },
+  } as Record<SectionLabel, { moves: number; rest: number }>,
+  /** Nas fases intensas, a cada N golpes fortes o Basser e o Guiter tocam a versão dupla. */
+  variantEvery: 3,
   /** Duração dos orbes de vibrato do Vocal (s). */
   orbLife: 4.5,
   /** Orbes de vibrato vivos ao mesmo tempo (o Vocal espera se o céu estiver cheio). */
@@ -2764,6 +2783,9 @@ export function createBossGame(timeline: Timeline, opts: PlatformOptions = {}): 
     phaseIndex: 0,
     lastAttack: { drummer: -99, basser: -99, guiter: -99, synth: -99, vox: -99, piano: -99 },
     nextBeatAt: emptyCounts(),
+    moveCount: emptyCounts(),
+    phraseLeft: 0,
+    rest: 0,
     act: null,
     motion,
   };
@@ -2815,14 +2837,21 @@ function liveOrbCount(state: PlatformState): number {
 /**
  * Marca o golpe de um instrumento: cria os AVISOS (hazards com `delay` até a batida)
  * e o `act` do chefe. O golpe em si dispara sozinho quando o delay de cada hazard
- * zera (na batida do canal). `amp` = intensidade do canal na batida; `accent` =
- * acento da batida escolhida. `lead` = segundos até essa batida (aviso).
+ * zera (na batida do canal). `amp` = intensidade do canal na batida; `lead` = segundos
+ * até a batida (aviso). Golpes em sequência (acorde, teclas, orbes) seguem as notas
+ * seguintes do próprio instrumento ou, se ele tocou uma só, todas juntas (noteRun).
  */
-function beginBossMove(state: PlatformState, b: PBoss, c: ChannelId, lead: number, amp: number, accent: number): void {
+function beginBossMove(state: PlatformState, b: PBoss, c: ChannelId, beat: Beat, lead: number, amp: number): void {
   const room = currentRoom(state);
   const W = room.width;
   const p = state.player;
-  const power = bossPower(amp, accent);
+  const power = bossPower(amp, beat.strength);
+  const label = sectionAt(state.timeline, beat.t).label;
+  const count = b.moveCount[c]++;
+  const double =
+    (label === 'ataque' || label === 'climax') &&
+    power >= BOSS_TUNING.strongPower &&
+    count % BOSS_TUNING.variantEvery === BOSS_TUNING.variantEvery - 1;
   let tail = 0.14; // ocupação depois da batida (golpe + recuperação curta)
   const push = (h: PBossHazard) => {
     if (state.bossHazards.length < BOSS_TUNING.hazardCap) state.bossHazards.push(h);
@@ -2844,12 +2873,15 @@ function beginBossMove(state: PlatformState, b: PBoss, c: ChannelId, lead: numbe
     case 'basser': {
       // Coluna de grave: trava no seu X e desce do céu até o chão (saia para o lado)
       const hw = 34 + 46 * power;
-      push(
-        bossHazard('column', c, clamp(p.x, 40, W - 40), GROUND_Y, hw, GROUND_Y, lead, Math.round(9 + 7 * power), power, {
-          life: 0.24,
-          life0: 0.24,
-        }),
-      );
+      const x0 = clamp(p.x, 40, W - 40);
+      const xs = [x0];
+      // versão dupla: a segunda coluna fecha o lado do centro e deixa um vão entre as duas
+      if (double) xs.push(x0 + (x0 < W / 2 ? 1 : -1) * (hw * 2 + 110));
+      for (const x of xs) {
+        push(
+          bossHazard('column', c, x, GROUND_Y, hw, GROUND_Y, lead, Math.round(9 + 7 * power), power, { life: 0.24, life0: 0.24 }),
+        );
+      }
       tail = 0.14;
       break;
     }
@@ -2857,12 +2889,12 @@ function beginBossMove(state: PlatformState, b: PBoss, c: ChannelId, lead: numbe
       // Corte horizontal na sua altura: faixa atravessando a arena (suba ou desça da faixa)
       const laneY = clamp(p.y - P_PLAYER_H / 2, 110, GROUND_Y - 40);
       const hh = 10 + 16 * power;
-      push(
-        bossHazard('lane', c, W / 2, laneY, W / 2, hh, lead, Math.round(8 + 6 * power), power, {
-          life: 0.16,
-          life0: 0.16,
-        }),
-      );
+      const ys = [laneY];
+      // versão dupla: outra corda 150 px acima (ou abaixo); entre as duas cabe o jogador
+      if (double) ys.push(laneY - 150 > 110 ? laneY - 150 : laneY + 150);
+      for (const y of ys) {
+        push(bossHazard('lane', c, W / 2, y, W / 2, hh, lead, Math.round(8 + 6 * power), power, { life: 0.16, life0: 0.16 }));
+      }
       tail = 0.14;
       break;
     }
@@ -2873,42 +2905,44 @@ function beginBossMove(state: PlatformState, b: PBoss, c: ChannelId, lead: numbe
       const pc = clamp(Math.floor(p.x / colW), 0, 6);
       const offs = [0, 2, -2, 3, -3, 1];
       const hw = 42 + 14 * power;
-      const stagger = 0.09;
+      const at = noteRun(state.timeline, c, beat, n);
       for (let k = 0; k < n; k++) {
         const col = (((pc + offs[k]!) % 7) + 7) % 7;
         const x = (col + 0.5) * colW;
         push(
-          bossHazard('chord', c, x, GROUND_Y, hw, GROUND_Y, lead + k * stagger, Math.round(7 + 6 * power), power, {
+          bossHazard('chord', c, x, GROUND_Y, hw, GROUND_Y, lead + at[k]!, Math.round(7 + 6 * power), power, {
             life: 0.18,
             life0: 0.18,
           }),
         );
       }
-      tail = (n - 1) * stagger + 0.16;
+      tail = at[n - 1]! + 0.16;
       break;
     }
     case 'piano': {
-      // Teclas caindo em cascata: 3..6 teclas com vãos, alternando aos lados de você
+      // Teclas caindo em cascata: 3..6 teclas com vãos, alternando aos lados de você. Cada
+      // tecla ATERRISSA na nota: a queda é a parte final do aviso
       const n = 3 + Math.round(3 * power);
       const step = 104 + 26 * power;
       const hw = 21 + 3 * power;
       const hh = 18;
-      const fall = 760 + 280 * power;
-      const stagger = 0.14;
+      const fallT = clamp(lead * 0.6, 0.24, 0.45);
+      const fall = (GROUND_Y + 6) / fallT; // de -hh-6 até encostar a base no chão
+      const at = noteRun(state.timeline, c, beat, n);
       const span = W - 72;
       const offs = [0, 1, -1, 2, -2, 3];
       for (let k = 0; k < n; k++) {
         let x = p.x + offs[k]! * step;
         x = 36 + ((((x - 36) % span) + span) % span); // teclado cíclico: dá a volta na arena
         push(
-          bossHazard('key', c, x, -hh - 6, hw, hh, lead + k * stagger, Math.round(7 + 6 * power), power, {
+          bossHazard('key', c, x, -hh - 6, hw, hh, lead + at[k]! - fallT, Math.round(7 + 6 * power), power, {
             speed: fall,
             life: 0.16,
             life0: 0.16,
           }),
         );
       }
-      tail = (n - 1) * stagger + 0.16;
+      tail = at[n - 1]! + 0.16;
       break;
     }
     case 'vox': {
@@ -2916,17 +2950,17 @@ function beginBossMove(state: PlatformState, b: PBoss, c: ChannelId, lead: numbe
       // respeitam o teto de orbes vivos para o céu não lotar num trecho só de voz
       const n = Math.max(1, Math.min(1 + Math.round(2 * power), BOSS_TUNING.orbCap - liveOrbCount(state)));
       const speed = 85 + 65 * power;
-      const stagger = 0.12;
+      const at = noteRun(state.timeline, c, beat, n);
       for (let k = 0; k < n; k++) {
         push(
-          bossHazard('orb', c, b.x, b.y, 12, 12, lead + k * stagger, Math.round(9 + 5 * power), power, {
-            speed,
+          bossHazard('orb', c, (k - (n - 1) / 2) * 40, b.y, 12, 12, lead + at[k]!, Math.round(9 + 5 * power), power, {
+            speed: speed * (1 + 0.12 * k), // vozes em ritmos diferentes não viram uma bola só
             life: BOSS_TUNING.orbLife,
             life0: BOSS_TUNING.orbLife,
           }),
         );
       }
-      tail = (n - 1) * stagger + 0.16;
+      tail = at[n - 1]! + 0.16;
       break;
     }
   }
@@ -2993,8 +3027,8 @@ function updateBossHazards(state: PlatformState, dt: number): void {
       } else {
         // orbe: nasce na "boca" do chefe, do lado do jogador
         const side = p.x >= b.x ? 1 : -1;
+        h.y = b.y + 6 + h.x; // durante o aviso, x guarda a posição da voz no acorde
         h.x = b.x + side * b.radius * 0.8;
-        h.y = b.y + 6;
         h.life = h.life0;
         state.events.push({ type: 'bossStrike', x: h.x, y: h.y, cls: h.cls, kind: h.kind });
       }
@@ -3120,6 +3154,10 @@ function updateBoss(state: PlatformState, dt: number, frame: Frame, musicTime: n
       // transição de fase estilo Cuphead: fica invulnerável, limpa avisos/golpes/tiros e "ruge"
       b.invuln = BOSS_TUNING.phaseInvuln;
       b.act = null;
+      b.phraseLeft = 0;
+      b.rest = 0;
+      // a rajada que estava no ar some com a limpeza: devolve a carga em vez de gastar à toa
+      if (state.blastShots.some((s) => !s.hitBoss)) p.charge = 1;
       state.bossHazards = [];
       state.bullets = [];
       state.pending = [];
@@ -3140,7 +3178,12 @@ function updateBoss(state: PlatformState, dt: number, frame: Frame, musicTime: n
   b.y = b.motion.y;
 
   // a música voltou ao início (loop): a fila de batidas puladas recomeça
-  if (musicTime < prevTime - 1e-6) for (const c of CHANNEL_IDS) b.nextBeatAt[c] = 0;
+  if (musicTime < prevTime - 1e-6) {
+    for (const c of CHANNEL_IDS) {
+      b.nextBeatAt[c] = 0;
+      b.lastAttack[c] = Math.min(b.lastAttack[c], musicTime) - state.timeline.duration;
+    }
+  }
 
   // transição de fase: o chefe "carrega" (não ataca); os golpes/avisos já foram limpos
   if (b.invuln > 0) return;
@@ -3155,7 +3198,12 @@ function updateBoss(state: PlatformState, dt: number, frame: Frame, musicTime: n
     act.windup = Math.max(0, act.windup - dt);
     if (!act.struck && act.windup <= 1e-9) act.struck = true;
     act.busy -= dt;
-    if (act.busy <= 0) b.act = null;
+    if (act.busy <= 0) {
+      b.act = null;
+      if (--b.phraseLeft <= 0) b.rest = BOSS_TUNING.phrase[sec.label].rest * beatPeriod(state.timeline);
+    }
+  } else if (b.rest > 0) {
+    b.rest = Math.max(0, b.rest - dt);
   }
 
   // 3) Livre: marca o próximo golpe NA PRÓXIMA BATIDA de um dos instrumentos. O ritmo
@@ -3167,7 +3215,8 @@ function updateBoss(state: PlatformState, dt: number, frame: Frame, musicTime: n
   //    depois da batida o chefe ainda fica ocupado `tail` segundos.
   if (!b.act) {
     const rhythm = rhythmFor(state, prevTime, musicTime);
-    const dur = state.timeline.duration;
+    // o respiro acaba na batida, não no aviso: o próximo golpe já pode ser avisado dentro dele
+    const minLead = Math.max(BOSS_TUNING.minLead, b.rest);
     let pick: {
       c: ChannelId;
       beat: Beat;
@@ -3179,7 +3228,7 @@ function updateBoss(state: PlatformState, dt: number, frame: Frame, musicTime: n
     for (const c of CHANNEL_IDS) {
       if (c === 'vox' && liveOrbCount(state) >= BOSS_TUNING.orbCap) continue;
       for (const u of rhythm.upcoming[c]!) {
-        if (u.in < BOSS_TUNING.minLead - 1e-6) continue;
+        if (u.in < minLead - 1e-6) continue;
         if (u.in > BOSS_TUNING.maxLead) break;
         if (u.beat.t < b.nextBeatAt[c]! - 1e-6) continue; // batidas que o instrumento pula depois de atacar
         // o canal precisa estar TOCANDO na batida (canal calado não ataca, mesmo com um
@@ -3189,7 +3238,7 @@ function updateBoss(state: PlatformState, dt: number, frame: Frame, musicTime: n
         const amp = clamp(beatFrame.intensity[c], 0, 1);
         const power = bossPower(amp, u.beat.strength);
         const last = b.lastAttack[c]!;
-        const wait = last > musicTime ? dur - last + musicTime : musicTime - last;
+        const wait = musicTime - last;
         const score =
           (0.2 + Math.min(BOSS_TUNING.queueWaitCap, Math.max(0, wait))) *
           (BOSS_TUNING.queueIntensity + (1 - BOSS_TUNING.queueIntensity) * amp) *
@@ -3200,12 +3249,14 @@ function updateBoss(state: PlatformState, dt: number, frame: Frame, musicTime: n
     }
     if (pick) {
       const c = pick.c;
-      beginBossMove(state, b, c, pick.lead, pick.amp, pick.beat.strength);
+      if (b.phraseLeft <= 0) b.phraseLeft = BOSS_TUNING.phrase[sec.label].moves;
+      b.rest = 0;
+      beginBossMove(state, b, c, pick.beat, pick.lead, pick.amp);
       const skip = pick.power >= BOSS_TUNING.strongPower ? 1 : 2;
       const list = beatsOf(state.timeline, c);
-      const idx = list.indexOf(pick.beat);
+      const idx = firstAfter(list, pick.beat.t + 1e-6) - 1;
       b.lastAttack[c] = pick.beat.t;
-      b.nextBeatAt[c] = idx >= 0 && idx + skip + 1 < list.length ? list[idx + skip + 1]!.t : Infinity;
+      b.nextBeatAt[c] = list[idx + skip + 1]?.t ?? Infinity;
     }
   }
 

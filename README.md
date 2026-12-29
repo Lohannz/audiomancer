@@ -30,9 +30,10 @@ Design e decisões: [DESIGN.md](DESIGN.md).
   canal** (onsets do instrumento na música) e agenda o golpe **em cima de uma
   batida do próprio canal**. O telegrafo aparece na arena durante o aviso
   (0,34–0,95 s antes) e o golpe dispara no instante em que o instrumento toca
-  aquela batida. Canal calado não tem batida e não ataca; depois de atacar, o
-  instrumento pula 1 ou 2 batidas suas (golpe forte pula 1; fraco pula 2). A
-  força = intensidade do canal na batida (0,65) + acento da batida (0,35), que
+  aquela batida. Canal calado não tem batida e não ataca; depois de
+  atacar, o instrumento pula 1 ou 2 batidas suas. O chefe luta em **frases**: alguns
+  golpes seguidos de um respiro curto, para você ler e revidar.
+  A força = intensidade do canal na batida (0,65) + acento da batida (0,35), que
   escala área, velocidade, quantidade e dano. O chefe faz **um golpe por vez**
   (aviso → batida → efeito → recuperação curta) e a fila entre os instrumentos
   mistura tempo de espera, volume do canal e força da batida, então música densa
@@ -40,10 +41,13 @@ Design e decisões: [DESIGN.md](DESIGN.md).
   **Drummer** = anel de choque rasteiro no chão (pule ou saia da área);
   **Basser** = coluna de grave no seu X (saia para o lado);
   **Guiter** = faixa de corte horizontal na sua altura (suba/desça da faixa);
-  **Synth** = acorde em arpejo de 2–4 pilares de equalizador em 7 faixas, sempre
-  sobrando faixa segura; **Piano** = 3–6 teclas caindo em cascata (passe pelos
-  vãos); **Vocal** = 1–3 orbes de vibrato lentos que te perseguem (corte com a
-  espada ou corra). Todo golpe tem **telegrafo visual próprio** antes da batida;
+  **Synth** = acorde de 2–4 pilares de equalizador em 7 faixas, sempre sobrando
+  faixa segura; **Piano** = 3–6 teclas em cascata (passe pelos vãos); **Vocal** =
+  1–3 orbes de vibrato lentos que te perseguem (corte com a
+  espada ou corra). Golpes múltiplos caem nas **próximas
+  notas reais** do instrumento; se só houver uma, saem juntos, como um acorde.
+  Todo golpe tem **telegrafo visual próprio** antes da batida, e a faixa do
+  instrumento no topo diz como desviar;
   os orbes dos instrumentos pulsam a cada batida do próprio canal e o que está
   devendo o golpe ganha um halo durante o aviso.
   O corpo do chefe **se move por uma IA guiada pelo RMS** (envelopes rápido e
@@ -62,8 +66,21 @@ Design e decisões: [DESIGN.md](DESIGN.md).
 - **Modo teste** (laboratório): uma classe por vez, **sem tomar dano**, com todos
   os sigilos. O áudio toca **só o instrumento da classe escolhida** e as outras
   classes somem de verdade; "Nenhuma" (0) devolve o mix completo. Atalhos 1–6
-  escolhem a classe. A classe assinatura da música aparece com ★ (e vira elite
+  (ou um clique na faixa do topo) escolhem a classe. A tela mostra a intenção e o
+  motivo de cada golpe, e avisa quando a música não tem aquele instrumento. A classe assinatura da música aparece com ★ (e vira elite
   no jogo normal).
+
+## Tela
+
+- **Faixas no topo**, uma por instrumento, sempre fora da área de jogo: as próximas
+  batidas (1,6 s) deslizam até a linha de acerto, a barra mostra a intensidade e a
+  faixa acende na batida. "Não toca" = a música não tem o instrumento.
+- **Mapa da música** na borda superior, com as seções e o ponto atual. Na luta, a
+  barra do chefe fica logo abaixo, marcada pelas fases.
+- **Fundo**: um equalizador e uma corda por instrumento, na cor da classe.
+- **Opções** (menu e pausa): volume da música, volume dos efeitos e **Reduzir
+  clarões e tremor**, que já nasce ligada se o sistema pede menos movimento.
+- O jogo pausa sozinho quando a janela perde o foco.
 
 ## Classes
 
@@ -90,7 +107,17 @@ mais vida, maior, mais dano e moveset ampliado.
   inteiramente no navegador — Web Worker + ONNX Runtime Web (WebGPU). O modelo
   (~116 MB, fp32) é baixado uma vez do Hugging Face e fica no Cache Storage; o
   áudio **nunca sai da máquina**. Há uma tela de progresso com botão
-  **"Pular e jogar com análise por frequência"**.
+  **"Pular e ler por frequência"**.
+- **A saída da IA é conferida** antes de valer: números inválidos, saturação, stems
+  mudos ou soma que não tem nada a ver com a música são recusados e **nunca vão para
+  a biblioteca**. O jogo tenta a GPU mais uma vez e, se não der, segue por frequência.
+  Resultado só estranho é aceito, com um aviso no console.
+- **A separação acontece uma vez por música** e é salva assim que termina. Trocar de
+  modo usa a música que já está na memória e leva cerca de 0,1 s.
+- **A CPU nunca entra sozinha**: são uns 20 minutos por música. Sem WebGPU, só começa
+  se você pedir, no botão "IA" da música salva.
+- **Batidas por instrumento:** cada stem é lido por fluxo espectral (quando entra
+  uma nota nova), e não pelo volume, e cada batida é cravada no ataque.
 - **Sem WebGPU, na demo ou se você pular:** a análise usa bandas de frequência
   (Basser 30–200 Hz, Guiter 250–800 Hz, Synth 800–2500 Hz, Vocal 2500–9000 Hz,
   Drummer = transientes). Nesse modo o **Piano** fica zerado (classe só de IA) e
@@ -130,6 +157,10 @@ num único arquivo comentado: **[`src/core/movesetConfig.ts`](src/core/movesetCo
   ela e, se não houver forte à vista, saem na fraca mesmo (o debug mostra
   `sem batida forte à vista` ou `batida rápida → slash`).
 
+- **Densidade**: `AIR_BUDGET` é o teto de projéteis inimigos na sala, contando os já
+  prometidos por um aviso; `MOVE_SHOTS` diz quantos cada golpe solta. Com o ar
+  cheio, o inimigo respira naquela batida em vez de sair do ritmo.
+
 A lógica que lê essa tabela é `src/core/enemyBrains.ts` (`chooseMoveAI`), pura e
 determinística. O **ambiente** também é respeitado (`platformSim.ts`): inimigos de
 chão nunca andam/rolam/escorregem para fora de um vão (param na beirada), pulos e
@@ -164,16 +195,19 @@ com os 6 stems separados por IA (PCM 16 bits: mono 32 kHz para a faixa e mono
 aparece no menu: clique para jogar na hora, sem decodificar nem rodar o Demucs de
 novo (carrega em menos de 1 s). Reenviar o mesmo arquivo também reaproveita a
 entrada salva. O `×` remove a música da biblioteca. Se você pular a separação,
-a música é salva sem stems (badge "análise por bandas") e pode ser reenviada
-depois para ganhar os stems. O áudio continua sem sair do computador.
+a música é salva com o arquivo original, e o botão "IA" separa depois, em estéreo e
+com a mesma qualidade.
+Músicas salvas por versões antigas continuam abrindo: na primeira vez os stems são
+conferidos. As que ficaram sem instrumentos e sem o arquivo original pedem para você
+soltar o arquivo de novo, uma vez. O áudio continua sem sair do computador.
 
 Dá para **carregar várias músicas de uma vez**: escolha vários arquivos no
 seletor (ou arraste todos juntos para a área de drop). Elas são decodificadas em
 lote, com progresso ("Importando 2 de 5…"), e todas entram na biblioteca para
 você escolher qual jogar em seguida (arquivos já salvos são pulados, sem apagar
 os stems existentes). A separação por IA (Demucs) roda ao carregar um arquivo
-individual; no lote a música entra com análise por bandas e pode ganhar stems
-depois reenviando o arquivo.
+individual; no lote a música entra sem stems e é separada na primeira vez que
+você a abre (com WebGPU).
 
 ## Rodar
 
@@ -235,7 +269,7 @@ há WebGPU; vários entram na biblioteca em lote).
 | Mirar | mouse |
 | Golpear com a espada (Metroidvania/Modo teste/Boss) | botão esquerdo (na direção do cursor) |
 | Atirar (Arena) | botão esquerdo (segure) |
-| Escolher classe no Modo teste | clique no painel ou teclas `1`–`6` (`0` = nenhuma) |
+| Escolher classe no Modo teste | clique na faixa do topo ou teclas `1`–`6` (`0` = nenhuma) |
 | Pausar | `Esc` |
 
 ## Estrutura

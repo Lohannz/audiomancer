@@ -1,4 +1,7 @@
+import { ANALYSIS_SAMPLE_RATE } from '../core/analysis';
 import { STEM_SAMPLE_RATE, type StemKey, type StemMap } from '../core/stemAnalysis';
+import { resampleMono } from '../ml/fft';
+import { checkStems } from '../ml/stemCheck';
 
 /**
  * Biblioteca local de músicas (IndexedDB): guarda a faixa (mono 32 kHz) e os
@@ -8,10 +11,6 @@ import { STEM_SAMPLE_RATE, type StemKey, type StemMap } from '../core/stemAnalys
  * COMPATIBILIDADE: só o áudio é guardado, nunca o resultado da análise, então toda música
  * salva é relida com a análise atual ao abrir. Os campos novos são opcionais e o banco continua
  * na versão 1: o que já estava salvo abre igual, e uma versão antiga do jogo ainda lê tudo.
- *
- * NÃO DESTRUTIVO: salvar a faixa sem stems (`stems: null`) preserva os stems e ganhos já
- * guardados para o mesmo id — nunca apaga uma separação boa porque um redo/importação não
- * trouxe stems.
  */
 
 const DB_NAME = 'audiomancer-library';
@@ -31,7 +30,16 @@ export interface LibraryMeta {
   hasStems: boolean;
   /** Tamanho aproximado guardado no navegador (bytes). */
   bytes: number;
+  /** Versão da conferência em que os stems passaram; ausente = salvos antes de ela existir. */
+  stemsChecked?: number;
+  /** O arquivo original está guardado: dá para separar de novo em estéreo, sem perder qualidade. */
+  hasFile?: boolean;
+  /** A separação foi pulada ou falhou: não insiste sozinha, espera o jogador pedir. */
+  aiSkipped?: boolean;
 }
+
+/** Aumente se a conferência (stemCheck.ts) mudar: os stems salvos são conferidos de novo. */
+const STEMS_CHECK_VERSION = 1;
 
 interface AudioBlob {
   id: string;
@@ -41,13 +49,18 @@ interface AudioBlob {
   stems: Partial<Record<StemKey, ArrayBuffer>> | null;
   /** Ganho aplicado antes de gravar (stem isolado pode passar de 1 e seria cortado); ausente = 1. */
   gains?: Partial<Record<StemKey, number>>;
+  /** Arquivo original. `samples` é mono a 32 kHz e não serve para separar: o resultado sai pior. */
+  file?: Blob;
 }
 
 export interface LoadedTrack {
   meta: LibraryMeta;
   samples: Float32Array;
   stems: StemMap | null;
+  file: Blob | null;
   stemRate: number;
+  /** Os stems salvos estavam estragados (motivo) e foram ignorados; o áudio está inteiro. */
+  brokenStems: string | null;
 }
 
 /** Ganho que faz o stem caber em ±1 sem cortar o pico. */
@@ -72,7 +85,7 @@ export function trackId(name: string, size: number): string {
   return `t${(h >>> 0).toString(16)}-${size.toString(36)}`;
 }
 
-/** Float32 [-1,1] -> PCM 16 bits (metade do espaço, qualidade de CD). */
+/** Float32 [-1,1] → PCM 16 bits (metade do espaço, qualidade de CD). */
 export function encodePcm16(samples: Float32Array): ArrayBuffer {
   const out = new Int16Array(samples.length);
   for (let i = 0; i < samples.length; i++) {
@@ -82,7 +95,7 @@ export function encodePcm16(samples: Float32Array): ArrayBuffer {
   return out.buffer;
 }
 
-/** PCM 16 bits -> Float32 [-1,1]. */
+/** PCM 16 bits → Float32 [-1,1]. */
 export function decodePcm16(buffer: ArrayBuffer): Float32Array {
   const src = new Int16Array(buffer);
   const out = new Float32Array(src.length);
@@ -157,66 +170,7 @@ export async function getLibraryMeta(id: string): Promise<LibraryMeta | null> {
   }
 }
 
-/** Lê o blob de áudio existente (readonly), se houver. */
-async function readExistingBlob(db: IDBDatabase, id: string): Promise<AudioBlob | null> {
-  try {
-    const tx = db.transaction(AUDIO_STORE, 'readonly');
-    const blob = await reqValue(tx.objectStore(AUDIO_STORE).get(id) as IDBRequest<AudioBlob | undefined>);
-    return blob ?? null;
-  } catch {
-    return null;
-  }
-}
-
-export interface StoredStems {
-  stems?: Partial<Record<StemKey, ArrayBuffer>> | null;
-  gains?: Partial<Record<StemKey, number>>;
-}
-
-export interface EncodedStems {
-  stemsBlob: Partial<Record<StemKey, ArrayBuffer>> | null;
-  gains: Partial<Record<StemKey, number>>;
-  bytes: number;
-}
-
-function encodeStems(stems: StemMap): EncodedStems {
-  const gains: Partial<Record<StemKey, number>> = {};
-  const stemsBlob: Partial<Record<StemKey, ArrayBuffer>> = {};
-  let bytes = 0;
-  for (const k of STEM_KEYS) {
-    const s = stems[k];
-    if (!s || s.length === 0) continue;
-    const g = fitGain(s);
-    gains[k] = g;
-    const b = encodePcm16(scaled(s, g));
-    stemsBlob[k] = b;
-    bytes += b.byteLength;
-  }
-  return { stemsBlob: Object.keys(stemsBlob).length > 0 ? stemsBlob : null, gains, bytes };
-}
-
-/**
- * Decide o que gravar em relação aos stems: se vieram stems novos, codifica e
- * substitui; se vier null, preserva os stems/ganhos já salvos (não destrutivo).
- */
-export function stemsForSave(stems: StemMap | null, existing: StoredStems | null): EncodedStems {
-  if (stems) return encodeStems(stems);
-  const prev = existing?.stems;
-  if (prev && Object.keys(prev).length > 0) {
-    let bytes = 0;
-    for (const k of STEM_KEYS) {
-      const b = prev[k];
-      if (b) bytes += b.byteLength;
-    }
-    return { stemsBlob: prev, gains: existing?.gains ?? {}, bytes };
-  }
-  return { stemsBlob: null, gains: {}, bytes: 0 };
-}
-
-/**
- * Grava (ou atualiza) a música + stems na biblioteca. Se `stems` for null, os
- * stems/ganhos já guardados para o mesmo id são preservados (não destrutivo).
- */
+/** Grava (ou atualiza) a música + stems na biblioteca. */
 export async function saveTrackToLibrary(input: {
   id: string;
   name: string;
@@ -224,33 +178,43 @@ export async function saveTrackToLibrary(input: {
   seed: number;
   samples: Float32Array;
   stems: StemMap | null;
+  file: Blob | null;
+  aiSkipped?: boolean;
 }): Promise<LibraryMeta> {
   if (!librarySupported()) throw new Error('Biblioteca não suportada neste navegador');
   const sampleBuf = encodePcm16(input.samples);
+  let stemsBlob: Partial<Record<StemKey, ArrayBuffer>> | null = null;
+  const gains: Partial<Record<StemKey, number>> = {};
+  let bytes = sampleBuf.byteLength;
+  if (input.stems) {
+    stemsBlob = {};
+    for (const k of STEM_KEYS) {
+      const s = input.stems[k];
+      if (!s || s.length === 0) continue;
+      const g = fitGain(s);
+      gains[k] = g;
+      const b = encodePcm16(scaled(s, g));
+      stemsBlob[k] = b;
+      bytes += b.byteLength;
+    }
+  }
+  bytes += input.file?.size ?? 0;
+  const hasStems = !!stemsBlob && Object.keys(stemsBlob).length > 0;
+  const meta: LibraryMeta = {
+    id: input.id,
+    name: input.name,
+    duration: input.duration,
+    savedAt: Date.now(),
+    seed: input.seed,
+    hasStems,
+    bytes,
+    hasFile: !!input.file,
+    aiSkipped: !hasStems && !!input.aiSkipped,
+    ...(hasStems ? { stemsChecked: STEMS_CHECK_VERSION } : {}),
+  };
+  const blob: AudioBlob = { id: input.id, samples: sampleBuf, stems: hasStems ? stemsBlob : null, gains, ...(input.file ? { file: input.file } : {}) };
   const db = await openDb();
   try {
-    // preserva uma separação já salva: salvar a faixa sem stems não pode apagá-los
-    const existing = input.stems ? null : await readExistingBlob(db, input.id);
-    const enc = stemsForSave(input.stems, existing);
-    const stemsBlob = enc.stemsBlob;
-    const gains = enc.gains;
-    const hasStems = !!stemsBlob && Object.keys(stemsBlob).length > 0;
-    const bytes = sampleBuf.byteLength + enc.bytes;
-    const meta: LibraryMeta = {
-      id: input.id,
-      name: input.name,
-      duration: input.duration,
-      savedAt: Date.now(),
-      seed: input.seed,
-      hasStems,
-      bytes,
-    };
-    const blob: AudioBlob = {
-      id: input.id,
-      samples: sampleBuf,
-      stems: hasStems ? stemsBlob : null,
-      gains,
-    };
     const tx = db.transaction([META_STORE, AUDIO_STORE], 'readwrite');
     tx.objectStore(META_STORE).put(meta);
     tx.objectStore(AUDIO_STORE).put(blob);
@@ -260,6 +224,22 @@ export async function saveTrackToLibrary(input: {
   } finally {
     db.close();
   }
+}
+
+/** Motivo pelo qual os stems salvos não prestam, ou null se estão bons. */
+export function savedStemsProblem(samples: Float32Array, stems: StemMap): string | null {
+  const mix = resampleMono(samples, ANALYSIS_SAMPLE_RATE, STEM_SAMPLE_RATE);
+  const sized: StemMap = {};
+  for (const k of STEM_KEYS) {
+    const s = stems[k];
+    if (!s) return `faltou o stem ${k}`;
+    // a reamostragem arredonda a duração: iguala antes de comparar amostra por amostra
+    if (Math.abs(s.length - mix.length) > STEM_SAMPLE_RATE * 0.1) return `o stem ${k} veio com duração errada`;
+    const fit = new Float32Array(mix.length);
+    fit.set(s.subarray(0, mix.length));
+    sized[k] = fit;
+  }
+  return checkStems(mix, sized).reason;
 }
 
 /** Lê uma música da biblioteca (amostras + stems, se houver). */
@@ -280,9 +260,20 @@ export async function loadTrackFromLibrary(id: string): Promise<LoadedTrack | nu
         const b = blob.stems[k];
         if (b) stems[k] = scaled(decodePcm16(b), 1 / (blob.gains?.[k] ?? 1));
       }
-      if (Object.keys(stems).length === 0) stems = null;
     }
-    return { meta, samples, stems, stemRate: STEM_SAMPLE_RATE };
+    // versões antigas gravavam o que a GPU devolvesse; confere uma vez e lembra o resultado
+    let brokenStems: string | null = null;
+    if (stems && meta.stemsChecked !== STEMS_CHECK_VERSION) {
+      brokenStems = savedStemsProblem(samples, stems);
+      if (brokenStems) stems = null;
+      else {
+        meta.stemsChecked = STEMS_CHECK_VERSION;
+        const put = db.transaction(META_STORE, 'readwrite');
+        put.objectStore(META_STORE).put(meta);
+        await txDone(put).catch(() => undefined);
+      }
+    }
+    return { meta, samples, stems, file: blob.file ?? null, stemRate: STEM_SAMPLE_RATE, brokenStems };
   } finally {
     db.close();
   }

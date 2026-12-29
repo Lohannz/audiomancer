@@ -1,19 +1,17 @@
 import { DEMUCS_STEM_KEYS, type DemucsStemKey, type DemucsStems } from './demucsTypes';
 
 /**
- * Diagnóstico da saída do separador (Demucs). A GPU pode devolver lixo sem dar
- * erro (NaN, zeros, duração errada); só esses defeitos duros invalidam o
- * resultado. Resíduo, pico e clipping são métricas de qualidade: ficam em
- * `warnings` e no log, mas não descartam uma separação que ainda dá para jogar.
+ * Confere se o que saiu do separador é música de verdade antes de jogar com isso ou salvar.
+ * GPUs com driver ruim devolvem NaN, zeros ou ruído saturado sem dar erro nenhum; sem esta
+ * checagem o lixo ia para a biblioteca e a música ficava quebrada para sempre.
  */
 
 export interface StemHealth {
-  /** A saída tem defeito duro (NaN, mudo, buraco, duração errada)? */
   ok: boolean;
-  /** Motivo do defeito duro, em português, ou null. */
+  /** Motivo da recusa em português, para mostrar ao jogador e registrar no console. */
   reason: string | null;
-  /** Avisos de qualidade (resíduo, saturação); não invalidam a saída. */
-  warnings: string[];
+  /** Algo estranho que não justifica jogar o resultado fora. */
+  warning: string | null;
   /** Energia do que falta quando se somam os stems, relativa à música (dB; menor é melhor). */
   residualDb: number;
   /** Maior amplitude entre todos os stems. */
@@ -27,10 +25,12 @@ export const STEM_LIMITS = {
   peakRatio: 4,
   clipped: 0.01,
   /**
-   * Medido com o modelo: música real soma de volta a -25 dB e timbre sintético
-   * difícil a -5 dB. Ruído ou stems de outra música ficam em 0 dB ou acima.
+   * Medido com o modelo: música real soma de volta a -25 dB e timbre sintético difícil a -5 dB.
+   * Acima de `suspectDb` só avisa. Recusar custa caro (o jogador perde os instrumentos), então
+   * isso só acontece acima de `garbageDb`: erro com o dobro da energia da música não é separação.
    */
-  residualDb: -2,
+  suspectDb: -2,
+  garbageDb: 3,
 };
 
 /** Trecho (amostras, ~1 s) usado para achar buracos: um segmento que a GPU devolveu zerado. */
@@ -49,7 +49,7 @@ export function checkStems(
   stems: Partial<DemucsStems>,
   keys: readonly DemucsStemKey[] = DEMUCS_STEM_KEYS,
 ): StemHealth {
-  const health: StemHealth = { ok: false, reason: null, warnings: [], residualDb: 0, peak: 0, clipped: 0 };
+  const health: StemHealth = { ok: false, reason: null, warning: null, residualDb: 0, peak: 0, clipped: 0 };
   const list: Float32Array[] = [];
   for (const k of keys) {
     const s = stems[k];
@@ -90,23 +90,19 @@ export function checkStems(
     errE += (m - sum) * (m - sum);
   }
   health.clipped = clipped / Math.max(1, mix.length * list.length);
-  if (mixE / Math.max(1, mix.length) < 1e-9) {
-    // música muda: não há o que separar (e tudo zero é a resposta certa)
-    return { ...health, ok: true, residualDb: -Infinity };
-  }
+  if (mixE / Math.max(1, mix.length) < 1e-9) return { ...health, ok: true, residualDb: -Infinity }; // música muda
   health.residualDb = 10 * Math.log10(Math.max(1e-12, errE / mixE));
   if (sumE < mixE * 1e-4) return { ...health, reason: 'todos os stems vieram mudos' };
-  if (holes > 0) return { ...health, reason: `${holes} s de música voltaram mudos` };
-
-  // Daqui para baixo são avisos de qualidade, não portão: a música ainda toca.
-  if (health.peak > Math.max(1, mixPeak) * STEM_LIMITS.peakRatio) {
-    health.warnings.push('a saída veio saturada');
+  if (health.residualDb > STEM_LIMITS.garbageDb) {
+    return { ...health, reason: `a soma dos stems não bate com a música (${health.residualDb.toFixed(1)} dB)` };
   }
-  if (health.residualDb > STEM_LIMITS.residualDb) {
-    if (health.clipped > STEM_LIMITS.clipped) health.warnings.push(`a saída veio saturada (${(health.clipped * 100).toFixed(1)}% em ±1)`);
-    health.warnings.push(`a soma dos stems não bate com a música (${health.residualDb.toFixed(1)} dB)`);
-  } else if (health.clipped > STEM_LIMITS.clipped) {
-    health.warnings.push(`a saída encostou em ±1 em ${(health.clipped * 100).toFixed(1)}% das amostras`);
+  const saturated =
+    health.peak > Math.max(1, mixPeak) * STEM_LIMITS.peakRatio ||
+    (health.clipped > STEM_LIMITS.clipped && health.residualDb > STEM_LIMITS.suspectDb);
+  if (holes > 0) health.warning = `${holes} s de música voltaram mudos`;
+  else if (saturated) health.warning = 'picos altos demais';
+  else if (health.residualDb > STEM_LIMITS.suspectDb) {
+    health.warning = `a soma dos stems se afasta da música (${health.residualDb.toFixed(1)} dB)`;
   }
   return { ...health, ok: true };
 }

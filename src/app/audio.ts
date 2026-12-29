@@ -1,6 +1,7 @@
 import { ANALYSIS_SAMPLE_RATE } from '../core/analysis';
 import type { ChannelId } from '../core/types';
 import { resampleMono } from '../ml/fft';
+import { settings } from './settings';
 
 export interface DecodedStereo {
   left: Float32Array;
@@ -103,7 +104,7 @@ export interface DecodedTrack {
  * Decodifica qualquer arquivo de áudio do navegador. Mantém o estéreo em 44,1 kHz
  * (para o Demucs separar os instrumentos) e gera o mono 32 kHz do jogo.
  */
-export async function decodeAudioFile(file: File): Promise<DecodedTrack> {
+export async function decodeAudioFile(file: Blob): Promise<DecodedTrack> {
   const arrayBuffer = await file.arrayBuffer();
   let buffer: AudioBuffer;
   try {
@@ -150,16 +151,16 @@ export class AudioEngine {
   private master: GainNode;
   private musicGain: GainNode;
   private sfxGain: GainNode;
-  private source: AudioBufferSourceNode | null = null;
+  private source: { node: AudioBufferSourceNode; gain: GainNode } | null = null;
   private buffer: AudioBuffer | null = null;
   /** Stems de instrumento separados por IA (modo teste toca o stem da classe escolhida). */
   private stemBuffers: Partial<Record<ChannelId, AudioBuffer>> = {};
+  /** Instante do contexto em que a música estaria em 0. Não muda ao trocar de fonte. */
   private startCtxTime = 0;
+  private playing = false;
   duration = 0;
   private sfxBudget = 0;
   private looping = false;
-  private loopStart = 0;
-  private loopEnd = 0;
   // cadeia de isolamento (modo teste): musicGain → filtros → gate → nível → master
   private isoFilters: BiquadFilterNode[] = [];
   private isoGate: GainNode;
@@ -171,9 +172,17 @@ export class AudioEngine {
     this.ctx = new AudioContext();
     this.master = this.ctx.createGain();
     this.master.gain.value = 0.9;
+    // Limitador SÓ nos efeitos: vários golpes juntos não viram susto de volume. A música vai direto
+    // para a saída: o compressor sobe o volume uns 3 dB e achata os trechos altos.
+    const limiter = this.ctx.createDynamicsCompressor();
+    limiter.threshold.value = -8;
+    limiter.knee.value = 6;
+    limiter.ratio.value = 14;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.16;
+    limiter.connect(this.master);
     this.master.connect(this.ctx.destination);
     this.musicGain = this.ctx.createGain();
-    this.musicGain.gain.value = 0.85;
     this.isoGate = this.ctx.createGain();
     this.isoGate.gain.value = 1;
     this.isoLevel = this.ctx.createGain();
@@ -192,8 +201,16 @@ export class AudioEngine {
     this.isoGate.connect(this.isoLevel);
     this.isoLevel.connect(this.master);
     this.sfxGain = this.ctx.createGain();
-    this.sfxGain.gain.value = 0.5;
-    this.sfxGain.connect(this.master);
+    this.sfxGain.connect(limiter);
+    this.musicGain.gain.value = 0.85 * settings.music;
+    this.sfxGain.gain.value = 0.5 * settings.sfx;
+  }
+
+  /** Aplica os volumes escolhidos pelo jogador. */
+  applyVolumes(): void {
+    const t = this.ctx.currentTime;
+    this.musicGain.gain.setTargetAtTime(0.85 * settings.music, t, 0.03);
+    this.sfxGain.gain.setTargetAtTime(0.5 * settings.sfx, t, 0.03);
   }
 
   /** Canal isolado no playback (null = música completa). */
@@ -238,23 +255,20 @@ export class AudioEngine {
   /**
    * Modo teste: deixa no playback só o som do canal/classe escolhido — as outras
    * classes somem. Com stems de IA, toca o stem real do instrumento (troca a fonte
-   * mantendo a posição da música). Sem IA (demo/fallback), filtra o mix pelas
-   * bandas de frequência de cada classe. `null` devolve o mix completo.
+   * mantendo a posição da música); se a música não tem esse stem, fica em silêncio.
+   * Sem IA (demo/fallback), filtra o mix pelas bandas de frequência de cada classe.
+   * `null` devolve o mix completo.
    */
   setIsolation(cls: ChannelId | null): void {
     if (cls === this.isoMode) return;
     this.isoMode = cls;
     const t = this.ctx.currentTime;
-    if (this.hasStems && this.buffer) {
+    if (this.hasStems) {
       // stems reais: filtros neutros e troca da fonte no ponto atual da música
       this.applyBandFilters(null);
       this.isoLevel.gain.setTargetAtTime(1, t, 0.02);
       this.setIsolationGate(1);
-      if (this.source) {
-        const offset = this.time;
-        const next = cls ? this.stemBuffers[cls] : this.buffer;
-        if (next) this.startLoopBuffer(next, offset, this.looping);
-      }
+      if (this.playing) this.swapSource(0.02);
       return;
     }
     // fallback por frequência
@@ -303,104 +317,93 @@ export class AudioEngine {
     this.duration = samples.length / ANALYSIS_SAMPLE_RATE;
   }
 
+  /** O que deve soar agora: a música, o stem da classe isolada ou nada (stem que não existe). */
+  private currentBuffer(): AudioBuffer | null {
+    if (this.isoMode && this.hasStems) return this.stemBuffers[this.isoMode] ?? null;
+    return this.buffer;
+  }
+
+  /**
+   * Começa a tocar a fonte atual na posição que o relógio manda e apaga a anterior. As duas
+   * trocam no MESMO instante agendado, com um cruzamento curto: sem estalo e sem sair do tempo.
+   */
+  private swapSource(fade: number): void {
+    const when = this.ctx.currentTime + 0.02;
+    this.fadeOut(when, fade);
+    const buf = this.currentBuffer();
+    if (!buf) return;
+    const node = this.ctx.createBufferSource();
+    node.buffer = buf;
+    if (this.looping) {
+      node.loop = true;
+      node.loopStart = 0;
+      node.loopEnd = this.duration;
+    }
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0, when);
+    gain.gain.linearRampToValueAtTime(1, when + fade);
+    node.connect(gain);
+    gain.connect(this.musicGain);
+    const pos = Math.max(0, when - this.startCtxTime);
+    node.start(when, this.looping ? pos % this.duration : Math.min(this.duration, pos));
+    this.source = { node, gain };
+  }
+
+  private begin(offset: number, loop: boolean): void {
+    if (!this.buffer) return;
+    this.looping = loop;
+    this.playing = true;
+    this.startCtxTime = this.ctx.currentTime + 0.02 - Math.max(0, Math.min(this.duration, offset));
+    this.swapSource(0.12); // entrada suave: a música nunca começa num estouro
+  }
+
   /** Toca a música carregada a partir de `offset` segundos (sem loop). */
   playFrom(offset = 0): void {
-    this.stopSource();
-    if (!this.buffer) return;
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.buffer;
-    src.connect(this.musicGain);
-    const off = Math.max(0, Math.min(this.duration, offset));
-    this.looping = false;
-    this.startCtxTime = this.ctx.currentTime - off;
-    src.start(0, off);
-    this.source = src;
-  }
-
-  /** Inicia a fonte em loop (buffer da música inteira, ou um stem) a partir de `offset`. */
-  private startLoopBuffer(buffer: AudioBuffer, offset: number, loop: boolean): void {
-    this.stopSource();
-    const src = this.ctx.createBufferSource();
-    src.buffer = buffer;
-    src.connect(this.musicGain);
-    const dur = this.duration;
-    if (loop) {
-      src.loop = true;
-      src.loopStart = 0;
-      src.loopEnd = dur;
-    }
-    this.looping = loop;
-    this.loopStart = 0;
-    this.loopEnd = dur;
-    const off = Math.max(0, Math.min(dur, offset));
-    this.startCtxTime = this.ctx.currentTime - off;
-    src.start(0, off);
-    this.source = src;
+    this.begin(offset, false);
   }
 
   /**
-   * Toca a música INTEIRA em loop (gapless): do início ao fim, sem cortar em
-   * trechos. Usado pelo Metroidvania — a faixa completa é a trilha e o relógio
-   * do mundo; quando chega ao fim, recomeça do zero. `stem` (opcional) toca só
-   * o stem separado daquela classe (modo teste, sem o resto da música).
+   * Toca a música INTEIRA em loop (gapless), do início ao fim, sem cortar em trechos: a faixa
+   * completa é a trilha e o relógio do mundo. Respeita o isolamento já escolhido, então o Modo
+   * teste começa direto no stem, sem um instante de música cheia antes.
    */
-  playLoopAll(stem: ChannelId | null = null): void {
-    if (!this.buffer) return;
-    const buf = stem ? (this.stemBuffers[stem] ?? this.buffer) : this.buffer;
-    this.startLoopBuffer(buf, 0, this.duration > 0.08);
+  playLoopAll(): void {
+    this.begin(0, this.duration > 0.08);
+  }
+
+  /** Atraso (s) entre o relógio do contexto e o que sai na caixa (fone Bluetooth passa de 0,1 s). */
+  private get latency(): number {
+    return Math.min(0.4, this.ctx.outputLatency || this.ctx.baseLatency || 0);
   }
 
   /**
-   * Toca só o trecho [start, end) da música em loop (gapless). `time` continua
-   * sendo a posição absoluta na faixa (dentro do trecho).
+   * Posição do que está sendo OUVIDO agora, em segundos corridos (não volta a zero no loop).
+   * É a entrada do MusicClock, que cuida do loop e dos passos.
    */
-  playRange(start: number, end: number): void {
-    this.stopSource();
-    if (!this.buffer) return;
-    const s = Math.max(0, Math.min(this.duration, start));
-    const e = Math.max(s, Math.min(this.duration, end));
-    const src = this.ctx.createBufferSource();
-    src.buffer = this.buffer;
-    src.connect(this.musicGain);
-    const canLoop = e - s > 0.08 && s < e - 0.02;
-    if (canLoop) {
-      src.loop = true;
-      src.loopStart = s;
-      src.loopEnd = e;
-    }
-    this.looping = canLoop;
-    this.loopStart = s;
-    this.loopEnd = e;
-    this.startCtxTime = this.ctx.currentTime;
-    src.start(0, s);
-    this.source = src;
+  get position(): number {
+    if (!this.playing) return 0;
+    const p = Math.max(0, this.ctx.currentTime - this.startCtxTime - this.latency);
+    return this.looping ? p : Math.min(this.duration + 1, p);
   }
 
-  /** Tempo atual da música em segundos (relógio do AudioContext). */
-  get time(): number {
-    if (!this.buffer) return 0;
-    const elapsed = Math.max(0, this.ctx.currentTime - this.startCtxTime);
-    if (this.looping) {
-      const span = Math.max(0.01, this.loopEnd - this.loopStart);
-      return this.loopStart + (elapsed % span);
-    }
-    return Math.min(this.duration, elapsed);
-  }
-
-  private stopSource(): void {
-    if (this.source) {
-      try {
-        this.source.stop();
-      } catch {
-        /* já parado */
-      }
-      this.source.disconnect();
-      this.source = null;
+  private fadeOut(when: number, fade: number): void {
+    const old = this.source;
+    if (!old) return;
+    this.source = null;
+    old.gain.gain.cancelScheduledValues(when);
+    old.gain.gain.setValueAtTime(1, when);
+    old.gain.gain.linearRampToValueAtTime(0, when + fade);
+    old.node.onended = () => old.gain.disconnect();
+    try {
+      old.node.stop(when + fade + 0.01);
+    } catch {
+      /* já parado */
     }
   }
 
   stop(): void {
-    this.stopSource();
+    this.fadeOut(this.ctx.currentTime, 0.03);
+    this.playing = false;
     this.buffer = null;
     this.duration = 0;
   }

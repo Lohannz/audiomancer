@@ -197,6 +197,24 @@ export const MOVE_LIGHT_ALT: Partial<Record<EnemyMove, EnemyMove>> = {
   arpeggio: 'staccato',
 };
 
+/** Projéteis que cada golpe solta (o maior caso, na classe assinatura); ausente = nenhum. */
+export const MOVE_SHOTS: Partial<Record<EnemyMove, number>> = {
+  bassShot: 1,
+  airVolley: 3,
+  finisher: 1,
+  note: 1,
+  chordFan: 7,
+  vibrato: 5,
+  staccato: 2,
+  arpeggio: 7,
+};
+
+/**
+ * Teto de projéteis inimigos na sala, contando os já prometidos por um aviso. Com o ar cheio o
+ * inimigo respira nessa batida: música densa continua no ritmo sem virar uma parede.
+ */
+export const AIR_BUDGET = 18;
+
 /** Ajustes de leitura da batida. */
 export const BEAT = {
   /** Força mínima do onset (0..1) para uma batida contar como FORTE (golpe pesado). */

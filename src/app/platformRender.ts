@@ -1,5 +1,5 @@
-import { frameAt, sectionAt } from '../core/analysis';
-import { BOSS_MOTION, bossMotionModeLabel } from '../core/bossMotion';
+import { frameAt } from '../core/analysis';
+import { BOSS_MOTION } from '../core/bossMotion';
 import { ENEMIES, ENEMY_ORDER } from '../core/enemies';
 import { MOVESET } from '../core/movesetConfig';
 import {
@@ -11,6 +11,7 @@ import {
   type AbilityId,
   type RoomDef,
 } from '../core/platformWorld';
+import { pulseAt } from '../core/rhythm';
 import type { SectionLabel } from '../core/types';
 import {
   P_SWORD_ANIM,
@@ -24,7 +25,8 @@ import {
   type PlatformEvent,
   type PlatformState,
 } from '../core/platformSim';
-import { CHANNEL_IDS } from '../core/types';
+import { InstrumentBays } from './instrumentBays';
+import { settings } from './settings';
 
 interface Particle {
   x: number;
@@ -106,12 +108,24 @@ const SECTION_LABEL: Record<SectionLabel, string> = {
   climax: 'CLÍMAX',
 };
 
+/** "#rrggbb" → "rgba(r, g, b, " já convertido: a conversão roda milhares de vezes por segundo. */
+const RGB = new Map<string, string>();
+
 function rgba(hex: string, alpha: number): string {
-  const h = hex.replace('#', '');
-  const r = parseInt(h.slice(0, 2), 16);
-  const g = parseInt(h.slice(2, 4), 16);
-  const b = parseInt(h.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  let head = RGB.get(hex);
+  if (head === undefined) {
+    const n = parseInt(hex.slice(1), 16);
+    head = `rgba(${n >> 16}, ${(n >> 8) & 255}, ${n & 255}, `;
+    RGB.set(hex, head);
+  }
+  return `${head}${alpha})`;
+}
+
+/** Tira os efeitos vencidos sem criar outra lista. */
+function dropDead(list: { life: number }[]): void {
+  let n = 0;
+  for (const e of list) if (e.life > 0) list[n++] = e;
+  list.length = n;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -156,6 +170,12 @@ export class PlatformRenderer {
   private rings: Ring[] = [];
   private texts: FloatText[] = [];
   private shake = 0;
+  /** Soco de câmera (0..1) no impacto. A simulação nunca congela: a música é quem manda no tempo. */
+  private punch = 0;
+  private bays = new InstrumentBays();
+  private vignette: CanvasGradient | null = null;
+  /** Altura do HUD do topo (px): o palco começa abaixo dele. */
+  private topInset = 0;
   private hurtFlash = 0;
   private relicFlash = 0;
   private relicColor = PLAYER_COLOR;
@@ -189,9 +209,34 @@ export class PlatformRenderer {
     this.canvas.height = Math.max(1, Math.floor(h * dpr));
     this.canvas.style.width = `${w}px`;
     this.canvas.style.height = `${h}px`;
-    this.scale = Math.min(w / VIEW_W, h / 720);
+    const free = Math.max(120, h - this.topInset);
+    this.scale = Math.min(w / VIEW_W, free / 720);
     this.offsetX = (w - VIEW_W * this.scale) / 2;
-    this.offsetY = (h - 720 * this.scale) / 2;
+    this.offsetY = this.topInset + (free - 720 * this.scale) / 2;
+    const ww = VIEW_W * this.scale;
+    const wh = 720 * this.scale;
+    const cx = this.offsetX + ww / 2;
+    const cy = this.offsetY + wh / 2;
+    this.vignette = this.ctx.createRadialGradient(cx, cy, Math.min(ww, wh) * 0.3, cx, cy, Math.max(ww, wh) * 0.72);
+    this.vignette.addColorStop(0, 'rgba(0,0,0,0)');
+    this.vignette.addColorStop(1, 'rgba(0,0,0,0.42)');
+  }
+
+  setTopInset(px: number): void {
+    if (px === this.topInset) return;
+    this.topInset = px;
+    this.resize();
+  }
+
+  /** Fundo do menu: o equalizador respirando, sem partida. */
+  renderIdle(dt: number): void {
+    this.animT += settings.reduceFx ? 0 : dt;
+    const ctx = this.ctx;
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.fillStyle = '#070a18';
+    ctx.fillRect(0, 0, this.cssW, this.cssH);
+    this.bays.idle(this.animT);
+    this.bays.draw(ctx, 0, this.cssW, this.cssH, this.cssH * 0.3, 1, this.animT, false);
   }
 
   screenToWorld(clientX: number, clientY: number): { x: number; y: number } {
@@ -207,6 +252,7 @@ export class PlatformRenderer {
     this.rings = [];
     this.texts = [];
     this.shake = 0;
+    this.punch = 0;
     this.hurtFlash = 0;
     this.relicFlash = 0;
     this.banner = null;
@@ -244,9 +290,10 @@ export class PlatformRenderer {
         // espada acertou o CHEFE: faíscas, anel, número de dano e tremor leve
         this.spawnParticles(ev.x, ev.y, 8, '#eafff3', 240, 0.3, 2.6, 120);
         this.rings.push({ x: ev.x, y: ev.y, r0: 10, r1: 42, life: 0.2, maxLife: 0.2, color: '#ffe6a8', width: 2.6 });
-        this.texts.push({ x: ev.x, y: ev.y - 18, text: `-${ev.damage}`, color: '#ffe6a8', life: 0.6, maxLife: 0.6, size: 15 });
-        this.shake = Math.max(this.shake, 4);
+        this.texts.push({ x: ev.x, y: ev.y - 18, text: `-${Math.round(ev.damage)}`, color: '#ffe6a8', life: 0.6, maxLife: 0.6, size: 15 });
+        this.punch = Math.max(this.punch, 0.5);
       } else if (ev.type === 'bossDown') {
+        this.punch = 1;
         // chefe derrotado: explosão colorida com as cores dos 6 instrumentos
         this.shake = Math.max(this.shake, 16);
         for (let k = 0; k < 4; k++) {
@@ -275,12 +322,13 @@ export class PlatformRenderer {
         this.spawnParticles(ev.x, ev.y, 16, c, 280, 0.55, 3.2, 240);
         this.rings.push({ x: ev.x, y: ev.y, r0: 8, r1: 56, life: 0.32, maxLife: 0.32, color: c, width: 3 });
         this.texts.push({ x: ev.x, y: ev.y - 14, text: `+${ev.gain}`, color: c, life: 0.85, maxLife: 0.85, size: 17 });
-        this.shake = Math.max(this.shake, 2.4);
+        this.punch = Math.max(this.punch, 0.4);
       } else if (ev.type === 'hurt') {
         this.hurtFlash = 0.6;
+        this.punch = 1;
         this.shake = Math.max(this.shake, 11);
         this.spawnParticles(ev.x, ev.y, 8, '#ff6b81', 200, 0.35, 3, 140);
-        this.texts.push({ x: ev.x, y: ev.y - 26, text: `-${ev.amount}`, color: '#ff8093', life: 0.7, maxLife: 0.7, size: 16 });
+        this.texts.push({ x: ev.x, y: ev.y - 26, text: `-${Math.max(1, Math.round(ev.amount))}`, color: '#ff8093', life: 0.7, maxLife: 0.7, size: 16 });
       } else if (ev.type === 'dash') {
         this.rings.push({ x: ev.x, y: ev.y, r0: 8, r1: 40, life: 0.22, maxLife: 0.22, color: PLAYER_COLOR, width: 2.5 });
         this.spawnParticles(ev.x, ev.y, 6, PLAYER_COLOR, 120, 0.25, 2.4, 0);
@@ -478,11 +526,11 @@ export class PlatformRenderer {
       p.x += p.vx * dt;
       p.y += p.vy * dt;
     }
-    this.particles = this.particles.filter((p) => p.life > 0);
+    dropDead(this.particles);
     for (const r of this.rings) r.life -= dt;
-    this.rings = this.rings.filter((r) => r.life > 0);
+    dropDead(this.rings);
     for (const t of this.texts) t.life -= dt;
-    this.texts = this.texts.filter((t) => t.life > 0);
+    dropDead(this.texts);
     if (this.banner) {
       this.banner.t -= dt;
       if (this.banner.t <= 0) this.banner = null;
@@ -505,7 +553,8 @@ export class PlatformRenderer {
     const ctx = this.ctx;
     if (!paused) {
       this.animT += dt;
-      this.shake = Math.max(0, this.shake - dt * 36);
+      this.shake = settings.reduceFx ? 0 : Math.max(0, this.shake - dt * 36);
+      this.punch = settings.reduceFx ? 0 : Math.max(0, this.punch - dt * 7);
       this.hurtFlash = Math.max(0, this.hurtFlash - dt * 1.5);
       this.relicFlash = Math.max(0, this.relicFlash - dt * 1.4);
       this.updateEffects(dt);
@@ -524,30 +573,35 @@ export class PlatformRenderer {
 
     // fundo em espaço de tela
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.fillStyle = '#03040a';
+    ctx.fillStyle = '#070a18';
     ctx.fillRect(0, 0, this.cssW, this.cssH);
 
     const shx = this.shake > 0 ? (this.rand() * 2 - 1) * this.shake : 0;
     const shy = this.shake > 0 ? (this.rand() * 2 - 1) * this.shake : 0;
 
     // mundo
+    const zoom = this.scale * (1 + 0.014 * this.punch);
+    const grow = (zoom - this.scale) / 2; // o zoom do soco cresce a partir do centro do palco
     ctx.setTransform(
-      this.dpr * this.scale,
+      this.dpr * zoom,
       0,
       0,
-      this.dpr * this.scale,
-      this.dpr * (this.offsetX - this.cameraX * this.scale + shx * this.scale),
-      this.dpr * (this.offsetY + shy * this.scale),
+      this.dpr * zoom,
+      this.dpr * (this.offsetX - VIEW_W * grow - this.cameraX * zoom + shx * this.scale),
+      this.dpr * (this.offsetY - 720 * grow + shy * this.scale),
     );
 
-    this.drawBackdrop(ctx, room, hue, energy, frame.intensity);
+    this.drawBackdrop(ctx, state, room, hue, energy, musicTime);
     this.drawAbyss(ctx, room);
     this.drawFloor(ctx, room, hue, energy);
     this.drawPlatforms(ctx, room, hue);
     this.drawShrine(ctx, state, room);
-    this.drawGate(ctx, state, room);
-    this.drawDoorHints(ctx, state, room);
+    // a luta do chefe é numa sala só: portais e setas de saída ali só confundiam
     if (state.boss) this.drawBoss(ctx, state, musicTime);
+    else {
+      this.drawGate(ctx, state, room);
+      this.drawDoorHints(ctx, state, room);
+    }
     this.drawBossHazards(ctx, state);
     this.drawShocks(ctx, state);
     this.drawBullets(ctx, state);
@@ -570,14 +624,12 @@ export class PlatformRenderer {
     const wy = this.offsetY;
     const ww = VIEW_W * s;
     const wh = 720 * s;
-    // vinheta
-    const vg = ctx.createRadialGradient(wx + ww / 2, wy + wh / 2, Math.min(ww, wh) * 0.3, wx + ww / 2, wy + wh / 2, Math.max(ww, wh) * 0.72);
-    vg.addColorStop(0, 'rgba(0,0,0,0)');
-    vg.addColorStop(1, 'rgba(0,0,0,0.5)');
-    ctx.fillStyle = vg;
-    ctx.fillRect(wx, wy, ww, wh);
+    if (this.vignette) {
+      ctx.fillStyle = this.vignette;
+      ctx.fillRect(wx, wy, ww, wh);
+    }
     // letterbox
-    ctx.fillStyle = '#03040a';
+    ctx.fillStyle = '#070a18';
     if (wy > 0) {
       ctx.fillRect(0, 0, this.cssW, wy);
       ctx.fillRect(0, wy + wh, this.cssW, this.cssH - (wy + wh));
@@ -587,19 +639,19 @@ export class PlatformRenderer {
       ctx.fillRect(wx + ww, 0, this.cssW - (wx + ww), this.cssH);
     }
     if (this.hurtFlash > 0) {
-      ctx.fillStyle = `rgba(255, 70, 100, ${this.hurtFlash * 0.3})`;
-      ctx.fillRect(0, 0, this.cssW, this.cssH);
+      ctx.fillStyle = `rgba(255, 70, 100, ${this.hurtFlash * (settings.reduceFx ? 0.1 : 0.3)})`;
+      ctx.fillRect(wx, wy, ww, wh);
     }
     if (this.relicFlash > 0) {
-      ctx.fillStyle = rgba(this.relicColor, this.relicFlash * 0.28);
-      ctx.fillRect(0, 0, this.cssW, this.cssH);
+      ctx.fillStyle = rgba(this.relicColor, this.relicFlash * (settings.reduceFx ? 0.08 : 0.28));
+      ctx.fillRect(wx, wy, ww, wh);
     }
     if (state.status === 'playing') {
       const low = state.player.hp / state.player.maxHp;
       if (low > 0 && low < 0.3) {
-        const pulse = 0.1 + 0.08 * Math.sin(this.animT * 7);
+        const pulse = settings.reduceFx ? 0.08 : 0.1 + 0.08 * Math.sin(this.animT * 7);
         ctx.fillStyle = `rgba(255, 50, 80, ${pulse})`;
-        ctx.fillRect(0, 0, this.cssW, this.cssH);
+        ctx.fillRect(wx, wy, ww, wh);
       }
     }
     // faixa de título da sala
@@ -612,14 +664,14 @@ export class PlatformRenderer {
       ctx.globalAlpha = clamp(k, 0, 1);
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.font = `900 ${Math.round(30 * s)}px "Segoe UI", system-ui, sans-serif`;
+      ctx.font = `900 ${Math.round(30 * s)}px Bahnschrift, "Segoe UI", system-ui, sans-serif`;
       ctx.lineWidth = 6;
       ctx.lineJoin = 'round';
       ctx.strokeStyle = 'rgba(3,4,10,0.8)';
       ctx.strokeText(b.title, cx, cy);
       ctx.fillStyle = b.color;
       ctx.fillText(b.title, cx, cy);
-      ctx.font = `700 ${Math.round(14 * s)}px "Segoe UI", system-ui, sans-serif`;
+      ctx.font = `700 ${Math.round(14 * s)}px Bahnschrift, "Segoe UI", system-ui, sans-serif`;
       ctx.lineWidth = 4;
       ctx.strokeText(b.sub, cx, cy + 28 * s);
       ctx.fillStyle = '#d7e4fb';
@@ -632,17 +684,18 @@ export class PlatformRenderer {
 
   private drawBackdrop(
     ctx: CanvasRenderingContext2D,
+    state: PlatformState,
     room: RoomDef,
     hue: number,
     energy: number,
-    intensity: Record<string, number>,
+    musicTime: number,
   ): void {
     const cam = this.cameraX;
     // céu
     const g = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
-    g.addColorStop(0, `hsl(${hue}, 48%, ${5 + energy * 7}%)`);
-    g.addColorStop(0.6, `hsl(${hue + 18}, 46%, ${4 + energy * 4}%)`);
-    g.addColorStop(1, `hsl(${hue + 30}, 44%, ${3 + energy * 2}%)`);
+    g.addColorStop(0, `hsl(${hue}, 50%, ${9 + energy * 8}%)`);
+    g.addColorStop(0.6, `hsl(${hue + 18}, 50%, ${7 + energy * 6}%)`);
+    g.addColorStop(1, `hsl(${hue + 30}, 48%, ${6 + energy * 4}%)`);
     ctx.fillStyle = g;
     ctx.fillRect(cam - 40, 0, VIEW_W + 80, GROUND_Y + 2);
 
@@ -672,21 +725,6 @@ export class PlatformRenderer {
       ctx.stroke();
     }
 
-    // "skyline" de equalizador: 5 colunas por canal, altura segue a intensidade do instrumento
-    const step = 74;
-    const bars = Math.ceil(span / step) + 1;
-    for (let i = 0; i < bars; i++) {
-      const ch = CHANNEL_IDS[i % CHANNEL_IDS.length]!;
-      const v = intensity[ch] ?? 0;
-      const x = i * step + (room.index % 3) * 17;
-      const h = 46 + v * 300 + Math.sin(this.animT * 1.4 + i * 0.9) * 10 * (0.3 + v);
-      const w = 34;
-      ctx.fillStyle = rgba(ENEMIES[ch].color, 0.05 + v * 0.13);
-      ctx.fillRect(x, GROUND_Y - h, w, h);
-      ctx.fillStyle = rgba(ENEMIES[ch].color, 0.14 + v * 0.3);
-      ctx.fillRect(x, GROUND_Y - h, w, 3);
-    }
-
     // pilares distantes
     ctx.fillStyle = `hsla(${hue}, 30%, 8%, 0.55)`;
     for (let i = 0; i < 7; i++) {
@@ -699,6 +737,10 @@ export class PlatformRenderer {
       ctx.fillStyle = `hsla(${hue}, 30%, 8%, 0.55)`;
     }
     ctx.restore();
+
+    // equalizador por instrumento, parado na tela; recua quando há golpe do chefe a ler
+    this.bays.listen(state.timeline, musicTime, true, state.sandboxClass);
+    this.bays.draw(ctx, cam, VIEW_W, GROUND_Y, 330, state.bossHazards.length > 0 ? 0.6 : 1, musicTime);
 
     // brilho central
     const rg = ctx.createRadialGradient(cam + VIEW_W * 0.5, GROUND_Y - 60, 40, cam + VIEW_W * 0.5, GROUND_Y - 60, 700);
@@ -841,12 +883,12 @@ export class PlatformRenderer {
     ctx.stroke();
     // glifo
     ctx.fillStyle = 'rgba(6, 8, 16, 0.9)';
-    ctx.font = '900 17px "Segoe UI", system-ui, sans-serif';
+    ctx.font = '900 17px Bahnschrift, "Segoe UI", system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(ab.glyph, rp.x, rp.y + Math.sin(this.animT * 2.2) * 5 + 1);
     // rótulo
-    ctx.font = '800 11px "Segoe UI", system-ui, sans-serif';
+    ctx.font = '800 11px Bahnschrift, "Segoe UI", system-ui, sans-serif';
     ctx.fillStyle = rgba(ab.color, 0.92);
     ctx.fillText('SIGILO', rp.x, rp.y - 44);
   }
@@ -899,11 +941,11 @@ export class PlatformRenderer {
     ctx.stroke();
     ctx.restore();
     ctx.fillStyle = ab.color;
-    ctx.font = '900 26px "Segoe UI", system-ui, sans-serif';
+    ctx.font = '900 26px Bahnschrift, "Segoe UI", system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(ab.glyph, mx, my + 1);
-    ctx.font = '800 12px "Segoe UI", system-ui, sans-serif';
+    ctx.font = '800 12px Bahnschrift, "Segoe UI", system-ui, sans-serif';
     ctx.fillStyle = 'rgba(6, 9, 18, 0.85)';
     ctx.fillText(`SELO · ${ab.label.toUpperCase()}`, mx + 1.5, my + 47);
     ctx.fillStyle = ab.color;
@@ -1249,6 +1291,7 @@ export class PlatformRenderer {
       const k = clamp(1 - h.delay / Math.max(1e-3, h.delay0), 0, 1); // progresso do aviso 0..1
       const pulse = 0.55 + 0.45 * Math.sin(t * (10 + 10 * k));
       ctx.save();
+      const flash = settings.reduceFx ? 0.5 : 1;
       if (!h.live) {
         // ================= AVISO (telegrafo) =================
         if (h.kind === 'shock') {
@@ -1456,7 +1499,7 @@ export class PlatformRenderer {
           const grow = 0.85 + 0.15 * (1 - fade);
           const x0 = h.x - h.hw * grow;
           const w = h.hw * 2 * grow;
-          ctx.globalAlpha = fade;
+          ctx.globalAlpha = fade * flash;
           ctx.shadowColor = color;
           ctx.shadowBlur = 26;
           const g = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
@@ -1478,7 +1521,7 @@ export class PlatformRenderer {
           const fade = clamp(h.life / Math.max(1e-3, h.life0), 0, 1);
           const y0 = h.y - h.hh;
           const bh = h.hh * 2;
-          ctx.globalAlpha = fade;
+          ctx.globalAlpha = fade * flash;
           ctx.shadowColor = color;
           ctx.shadowBlur = 24;
           ctx.fillStyle = rgba(color, 0.65);
@@ -1589,9 +1632,6 @@ export class PlatformRenderer {
     const b = state.boss;
     if (!b) return;
     const frame = frameAt(state.timeline, musicTime);
-    const sec = sectionAt(state.timeline, musicTime);
-    const secs = state.timeline.sections;
-    const phaseIdx = Math.max(0, secs.indexOf(sec));
     const bx = b.x;
     const by = b.y;
     const r = b.radius;
@@ -1671,7 +1711,7 @@ export class PlatformRenderer {
       const color = ENEMIES[c].color;
       const active = frame.active[c];
       const inten = frame.intensity[c];
-      const on = frame.onset[c];
+      const on = pulseAt(state.timeline, c, musicTime);
       // o orbe pulsa na batida do PRÓPRIO canal (onset) e cresce com a intensidade;
       // durante o aviso do golpe ele pulsa forte e a área aparece no chão/arena.
       const acting = b.act !== null && b.act.cls === c;
@@ -1698,7 +1738,7 @@ export class PlatformRenderer {
       ctx.fill();
       ctx.shadowBlur = 0;
       ctx.fillStyle = 'rgba(5,8,16,0.82)';
-      ctx.font = '900 11px "Segoe UI", system-ui, sans-serif';
+      ctx.font = '900 11px Bahnschrift, "Segoe UI", system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(ENEMIES[c].label[0]!, ox, oy + 0.5);
@@ -1815,61 +1855,6 @@ export class PlatformRenderer {
     }
     ctx.restore();
 
-    // rótulo discreto do modo de movimento escolhido pela IA do RMS
-    ctx.save();
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.font = '700 10px "Segoe UI", system-ui, sans-serif';
-    ctx.globalAlpha = 0.6;
-    ctx.fillStyle = mo.mode === 'dive' || mo.mode === 'sweep' ? '#ff9aa8' : '#cfd9ee';
-    ctx.fillText(bossMotionModeLabel(mo.mode).toUpperCase(), bx, by - r - 20);
-    ctx.restore();
-
-    // BARRA DE VIDA DO CHEFE no topo central (segmentos = seções da música)
-    const barW = 560;
-    const barH = 16;
-    const bx0 = (VIEW_W - barW) / 2;
-    const by0 = 26;
-    ctx.save();
-    ctx.fillStyle = 'rgba(6, 8, 18, 0.82)';
-    roundRectPath(ctx, bx0 - 4, by0 - 4, barW + 8, barH + 8, 10);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(255, 230, 168, 0.5)';
-    ctx.lineWidth = 1.5;
-    roundRectPath(ctx, bx0 - 4, by0 - 4, barW + 8, barH + 8, 10);
-    ctx.stroke();
-    const frac = clamp(b.hp / Math.max(1, b.maxHp), 0, 1);
-    const grad = ctx.createLinearGradient(bx0, 0, bx0 + barW, 0);
-    grad.addColorStop(0, '#c77dff');
-    grad.addColorStop(0.55, '#ff5d73');
-    grad.addColorStop(1, '#ffd23f');
-    ctx.fillStyle = grad;
-    roundRectPath(ctx, bx0, by0, Math.max(6, barW * frac), barH, 7);
-    ctx.fill();
-    // marcas das fases (divisões por duração das seções)
-    ctx.strokeStyle = 'rgba(3, 4, 10, 0.75)';
-    ctx.lineWidth = 2;
-    const totalDur = Math.max(0.01, state.timeline.duration);
-    let acc = 0;
-    for (let i = 0; i < secs.length - 1; i++) {
-      acc += Math.max(0, secs[i]!.end - secs[i]!.start);
-      const x = bx0 + barW * clamp(acc / totalDur, 0, 1);
-      ctx.beginPath();
-      ctx.moveTo(x, by0);
-      ctx.lineTo(x, by0 + barH);
-      ctx.stroke();
-    }
-    // textos: nome do chefe e fase
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.font = '700 10px "Segoe UI", system-ui, sans-serif';
-    ctx.fillStyle = '#cfd9ee';
-    const secLabel = sec.label === 'climax' ? 'CLÍMAX' : sec.label.toUpperCase();
-    ctx.fillText(`FASE ${phaseIdx + 1}/${secs.length} · ${secLabel}`, VIEW_W / 2, by0 - 14);
-    ctx.font = '900 12px "Segoe UI", system-ui, sans-serif';
-    ctx.fillStyle = '#ffe6a8';
-    ctx.fillText('A MÚSICA — CHEFE', VIEW_W / 2, by0 + barH + 16);
-    ctx.restore();
   }
 
   private drawEnemies(ctx: CanvasRenderingContext2D, state: PlatformState): void {
@@ -2374,7 +2359,7 @@ export class PlatformRenderer {
     // letra da classe
     ctx.shadowBlur = 0;
     ctx.fillStyle = 'rgba(5, 8, 16, 0.85)';
-    ctx.font = `900 ${Math.round(r * 0.82)}px "Segoe UI", system-ui, sans-serif`;
+    ctx.font = `900 ${Math.round(r * 0.82)}px Bahnschrift, "Segoe UI", system-ui, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(def.label[0]!, 0, 1);
@@ -2409,14 +2394,14 @@ export class PlatformRenderer {
     }
 
     // nome do golpe durante o telegrafo (e no início do strike)
-    if (e.move && (e.act === 'windup' || (e.act === 'strike' && e.actDur > 0 && e.actT > e.actDur * 0.5))) {
+    if (!state.sandbox && e.move && (e.act === 'windup' || (e.act === 'strike' && e.actDur > 0 && e.actT > e.actDur * 0.5))) {
       const big = BIG_MOVES.has(e.move);
       const label = e.elite ? `★ ${MOVE_LABEL[e.move]}` : MOVE_LABEL[e.move];
       const size = big ? 13 : 10;
       const ly = e.y - e.h - (e.hp < e.maxHp ? 24 : 12) - clamp(e.charge, 0, 1) * 4;
       ctx.save();
       ctx.globalAlpha = e.act === 'windup' ? 0.55 + 0.45 * e.charge : 1;
-      ctx.font = `900 ${size}px "Segoe UI", system-ui, sans-serif`;
+      ctx.font = `900 ${size}px Bahnschrift, "Segoe UI", system-ui, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       const tw = ctx.measureText(label).width + 12;
@@ -2431,18 +2416,18 @@ export class PlatformRenderer {
     // Debug da IA no Modo teste: intenção atual + porquê da escolha (movesetConfig.ts)
     if (state.sandbox && e.age > 0.2) {
       const aiLabel = !e.active
-        ? 'IA pausado · canal calado'
-        : e.act === 'windup' && e.move
-          ? `IA ${MOVE_LABEL[e.move]} · ${e.intentWhy || 'frase'}`
+        ? 'parado: o instrumento calou'
+        : e.move && (e.act === 'windup' || e.act === 'strike')
+          ? `${MOVE_LABEL[e.move]} (${!e.intentWhy || e.intentWhy === 'frase' ? 'próximo da frase' : e.intentWhy})`
           : e.act === 'recover'
             ? e.intent === 'respiro'
-              ? 'IA respiro · frase'
-              : 'IA recupera'
-            : `IA ${e.intent || MOVESET[e.cls].pathLabel}`;
-      const size = 10;
+              ? 'respiro entre frases'
+              : 'recuperando'
+            : `${e.intent || MOVESET[e.cls].pathLabel}: esperando a batida`;
+      const size = 13;
       const ly = e.y - e.h - (e.hp < e.maxHp ? 40 : 30);
       ctx.save();
-      ctx.font = `700 ${size}px "Segoe UI", system-ui, sans-serif`;
+      ctx.font = `700 ${size}px Bahnschrift, "Segoe UI", system-ui, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       const tw = ctx.measureText(aiLabel).width + 12;
@@ -2690,7 +2675,7 @@ export class PlatformRenderer {
     for (const t of this.texts) {
       const k = t.life / t.maxLife;
       ctx.globalAlpha = Math.min(1, k * 1.6);
-      ctx.font = `800 ${t.size}px "Segoe UI", system-ui, sans-serif`;
+      ctx.font = `800 ${t.size}px Bahnschrift, "Segoe UI", system-ui, sans-serif`;
       ctx.lineWidth = 4;
       ctx.lineJoin = 'round';
       ctx.strokeStyle = 'rgba(3,4,10,0.88)';

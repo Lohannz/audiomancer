@@ -9,6 +9,7 @@ import {
   type SimEvent,
 } from '../core/sim';
 import type { ChannelId } from '../core/types';
+import { settings } from './settings';
 
 interface Particle {
   x: number;
@@ -83,6 +84,8 @@ export class Renderer {
   private particles: Particle[] = [];
   private rings: Ring[] = [];
   private texts: FloatText[] = [];
+  /** Altura do HUD do topo (px): a arena começa abaixo dele. */
+  private topInset = 0;
   private shake = 0;
   private hurtFlash = 0;
   private animT = 0;
@@ -113,9 +116,16 @@ export class Renderer {
     this.canvas.height = Math.max(1, Math.floor(h * dpr));
     this.canvas.style.width = `${w}px`;
     this.canvas.style.height = `${h}px`;
-    this.scale = Math.min(w / ARENA_W, h / ARENA_H);
+    const free = Math.max(120, h - this.topInset);
+    this.scale = Math.min(w / ARENA_W, free / ARENA_H);
     this.offsetX = (w - ARENA_W * this.scale) / 2;
-    this.offsetY = (h - ARENA_H * this.scale) / 2;
+    this.offsetY = this.topInset + (free - ARENA_H * this.scale) / 2;
+  }
+
+  setTopInset(px: number): void {
+    if (px === this.topInset) return;
+    this.topInset = px;
+    this.resize();
   }
 
   screenToWorld(clientX: number, clientY: number): { x: number; y: number } {
@@ -193,7 +203,7 @@ export class Renderer {
     const ctx = this.ctx;
     if (!paused) {
       this.animT += dt;
-      this.shake = Math.max(0, this.shake - dt * 34);
+      this.shake = settings.reduceFx ? 0 : Math.max(0, this.shake - dt * 34);
       this.hurtFlash = Math.max(0, this.hurtFlash - dt * 1.5);
       this.updateEffects(dt);
     }
@@ -205,7 +215,7 @@ export class Renderer {
 
     // fundo (espaço da carta)
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.fillStyle = '#03040a';
+    ctx.fillStyle = '#070a18';
     ctx.fillRect(0, 0, this.cssW, this.cssH);
 
     // mundo
@@ -248,7 +258,7 @@ export class Renderer {
     ctx.fillRect(0, 0, ARENA_W, ARENA_H);
 
     if (this.hurtFlash > 0) {
-      ctx.fillStyle = `rgba(255, 70, 100, ${this.hurtFlash * 0.32})`;
+      ctx.fillStyle = `rgba(255, 70, 100, ${this.hurtFlash * (settings.reduceFx ? 0.1 : 0.32)})`;
       ctx.fillRect(0, 0, ARENA_W, ARENA_H);
     }
     const lowHp = state.player.hp / state.player.maxHp;
@@ -387,7 +397,7 @@ export class Renderer {
     for (const t of this.texts) {
       const k = t.life / t.maxLife;
       ctx.globalAlpha = Math.min(1, k * 1.6);
-      ctx.font = `800 ${t.size}px "Segoe UI", system-ui, sans-serif`;
+      ctx.font = `800 ${t.size}px Bahnschrift, "Segoe UI", system-ui, sans-serif`;
       ctx.lineWidth = 4;
       ctx.strokeStyle = 'rgba(3,4,10,0.85)';
       const y = t.y - (1 - k) * 26;
@@ -545,7 +555,7 @@ export class Renderer {
         ctx.shadowBlur = 0;
         const ch = def.label[0]!;
         ctx.fillStyle = 'rgba(5, 8, 16, 0.82)';
-        ctx.font = `900 ${Math.round(r * 0.85)}px "Segoe UI", system-ui, sans-serif`;
+        ctx.font = `900 ${Math.round(r * 0.85)}px Bahnschrift, "Segoe UI", system-ui, sans-serif`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(ch, 0, 1);

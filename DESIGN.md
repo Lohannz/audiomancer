@@ -128,7 +128,7 @@ manter** — não é descartável. Plano:
   no impacto. No caminho cada projétil atravessa e fere cada inimigo uma vez
   (`P_BLAST_DAMAGE` = 24 por projétil, com empurrão), fere o chefe uma vez por
   projétil e apaga projéteis inimigos e orbes do Vocal (`updateBlastShots`).
-  HUD (`platformHud.ts`) mostra a barra "EXPLOSÃO [C]" e o jogador tem um anel
+  O HUD (`hud.ts`) mostra a barra com a tecla `C` e o jogador tem um anel
   de carga ao redor (brilha quando cheia).
 - **Quicar no chefe**: caindo sobre a parte de cima do círculo do corpo
   (`vy > 0`, zona superior), o jogador leva impulso (`P_STOMP_V` = 760) e
@@ -160,17 +160,36 @@ manter** — não é descartável. Plano:
   toca só o stem da classe ("Nenhuma" = mix completo). Com IA não há metrônomo: se a
   música não tem o instrumento, o stem é silencioso e a classe fica parada.
 
+## Leitura rítmica, relógio e tela (v3)
+
+- **Batida = nota nova, não volume** (`src/core/onsets.ts`). Num baixo de 41 Hz um ciclo dura mais que um frame, então o volume sobe e desce com a própria onda e "bate" sem parar. O fluxo espectral por stem, com limiar adaptativo e intervalo mínimo por instrumento, só reage quando entra uma nota. O instante é cravado comparando a energia antes e depois (erro típico de 1 a 4 ms na música sintética de teste).
+- **Vazamento**: um ataque fraco que coincide com um forte em outro stem é resto da separação e sai (`stemAnalysis.ts`).
+- **"Ativo" = em frase** (`phrasesOf`): o canal fica aceso do primeiro ao último ataque de uma frase, mais a cauda da nota. Não pisca entre batidas (piscar cancelava o aviso) nem fica aceso por um pad parado.
+- **Andamento** (`tempo.ts`): autocorrelação dos ataques. Serve para subdivisões e efeitos; **nenhum golpe do chefe nasce da grade**, só de notas reais (`noteRun`).
+- **Relógio** (`musicClock.ts`): a simulação anda em passos fixos de 1/60 s e o relógio persegue a posição que se OUVE (descontada a latência de saída). Desvio pequeno é corrigido aos poucos; laço, pausa longa e salto ressincronizam e cancelam avisos órfãos.
+- **Por que não há hitstop**: congelar a simulação no impacto atrasa o golpe seguinte em relação à música. O impacto vem de um soco de câmera, partículas e número de dano.
+- **Teto de projéteis** (`AIR_BUDGET`): com batidas mais fiéis, um piano corrido com 5 inimigos passava de 60 projéteis na tela. Com o ar cheio o inimigo usa o respiro da frase.
+- **Conferência da IA** (`src/ml/stemCheck.ts`): o resíduo da soma dos stems fica entre -25 e -32 dB em música real e perto de -5 dB em timbre sintético difícil. Só é recusado o que é lixo com certeza (valores inválidos, tudo mudo, resíduo acima de +3 dB); o resto passa com aviso. Recusar por engano custa muito mais ao jogador que aceitar algo estranho.
+- **Sem CPU automática** (`demucsClient.ts`): são ~20 min por música. A GPU tem duas tentativas e o jogo segue por frequência; a CPU só roda a pedido.
+- **Separar sempre do arquivo original**: a biblioteca guarda o arquivo (`file`), porque `samples` é mono a 32 kHz. Uma versão chegou a separar dessa cópia mandando o mesmo vetor nos dois canais; o worker normalizava duas vezes e a saída vinha estragada.
+- **Música na memória** (`playLoaded` em `main.ts`): trocar de modo não decodifica, separa nem analisa de novo.
+- **Limitador só nos efeitos** (`audio.ts`): na música, ele subia o volume uns 3 dB e achatava os trechos altos.
+- **Biblioteca**: mesmo banco (v1), só com campos opcionais novos (`stemsChecked`, `gains`, `file`, `hasFile`, `aiSkipped`). Não há migração nem perda: uma versão antiga ainda abre o que a nova gravou. `gains` guarda o ganho de stems acima de 0 dB, que antes eram cortados.
+- **Análise em Workers** (`src/app/analysisClient.ts`): um por instrumento, em paralelo. Uma música salva de 3:32 abre em ~3 s, sem congelar a tela.
+- **HUD** (`hud.ts`, `channelStrip.ts`): as faixas mostram o futuro (1,6 s), porque ver a batida só quando ela acontece não ajuda a reagir. O HUD mede a própria altura e empurra o palco para baixo (`setTopInset`), então nunca cobre a área de jogo.
+- **Fundo** (`instrumentBays.ts`): seis equalizadores com história curta (cada barra é 45 ms mais antiga que a do centro) e uma corda que vibra na batida.
+
 ## Modo BOSS - "A Música" (v5)
 
 - Arena única de uma tela (1280 px, duas plataformas laterais); jogador com dash, salto duplo, planar e espada.
 - O chefe é a música: corpo central com rosto + 6 orbes (um por instrumento/canal). Fases = seções da faixa (transição invulnerável de 0,9 s que limpa avisos/golpes/orbes e segura os ataques).
-- **Agendamento por batida do canal (v5)**: cada golpe é marcado e disparado numa **batida real do próprio canal** (`beatsOf`: onset > 0,24), sem carga lenta. Com `act === null`, o chefe olha as próximas batidas de cada canal entre `minLead` (0,34 s, telegrafo mínimo para ler e reagir) e `maxLead` (0,95 s), só as batidas em que o canal está de fato tocando (`frameAt(beat).active` — canal calado não ataca nem com transiente solto) e ignora as que o instrumento pulou (`nextBeatAt`). Entre os candidatos escolhe pela fila `(0,2 + min(4, espera desde o último ataque do canal)) * (0,45 + 0,55*intensidade na batida) * (0,7 + 0,6*acento)` (`queue*` em `BOSS_TUNING`). O escolhido cria os hazards com `delay = lead` (o aviso aparece na hora e dispara quando o delay zera, exatamente na batida), ocupa `act` (windup + `tail`) e pula 1 batida própria depois de um golpe forte (`power >= 0,55`) ou 2 depois de um fraco (`strongPower`). A força = `0,65*intensidade + 0,35*acento` (`bossPower`), escalando tamanho, velocidade, quantidade e dano continuamente. Um golpe por vez; no `Forget.mp3` real isso dá ~1,1 golpes/s (190 golpes em 168 s, erro 0 em relação à batida do canal, os 6 instrumentos participando, respiro final quase sem golpes). O Vocal respeita `orbCap` (5 orbes vivos).
+- **Agendamento por batida do canal (v5)**: cada golpe é marcado e disparado numa **batida real do próprio canal** (`beatsOf`: onset > 0,24), sem carga lenta. Com `act === null`, o chefe olha as próximas batidas de cada canal entre `minLead` (0,34 s, telegrafo mínimo para ler e reagir) e `maxLead` (0,95 s), só as batidas em que o canal está de fato tocando (`frameAt(beat).active` — canal calado não ataca nem com transiente solto) e ignora as que o instrumento pulou (`nextBeatAt`). Entre os candidatos escolhe pela fila `(0,2 + min(4, espera desde o último ataque do canal)) * (0,45 + 0,55*intensidade na batida) * (0,7 + 0,6*acento)` (`queue*` em `BOSS_TUNING`). O escolhido cria os hazards com `delay = lead` (o aviso aparece na hora e dispara quando o delay zera, exatamente na batida), ocupa `act` (windup + `tail`) e pula 1 batida própria depois de um golpe forte (`power >= 0,55`) ou 2 depois de um fraco (`strongPower`). Por cima disso há **frases**: depois de alguns golpes vem um respiro, cujo tamanho depende da seção. A força = `0,65*intensidade + 0,35*acento` (`bossPower`), escalando tamanho, velocidade, quantidade e dano continuamente. Um golpe por vez; no `Forget.mp3` real isso dá ~1,1 golpes/s (190 golpes em 168 s, erro 0 em relação à batida do canal, os 6 instrumentos participando, respiro final quase sem golpes). O Vocal respeita `orbCap` (5 orbes vivos).
 - **Movesets por instrumento** (`BOSS_MOVE_KIND`, `beginBossMove`, `updateBossHazards`):
   - Drummer → `shock`: anel de choque rasteiro no chão (vira `PShock` em `state.shocks`), `maxR = 150+190*power`, dano 7–14; pule ou saia da área.
   - Basser → `column`: coluna de grave no X do jogador travado no aviso, `hw = 34+46*power`, dano 9–16, clarão de 0,24 s; saia para o lado.
   - Guiter → `lane`: faixa horizontal atravessando a arena na altura do jogador travada no aviso, `hh = 10+16*power`, viva 0,16 s, dano 8–14; suba/desça da faixa.
-  - Synth → `chord`: 2–4 pilares de equalizador em 7 faixas fixas, offsets `[0,+2,-2,+3]` a partir da faixa do jogador (a dele primeiro, vizinhas seguras), atraso em arpejo 0,09 s, `hw = 42+14*power`, dano 7–13; corra para faixa segura.
-  - Piano → `key`: 3–6 teclas caindo em cascata (espaçamento `104+26*power` a partir do X do jogador, com wrap-around), atraso 0,14 s, queda `760+280*power` px/s, dano 7–13; passe pelos vãos.
+  - Synth → `chord`: 2–4 pilares de equalizador em 7 faixas fixas, offsets `[0,+2,-2,+3]` a partir da faixa do jogador (a dele primeiro, vizinhas seguras), cada pilar numa nota real seguinte do canal, `hw = 42+14*power`, dano 7–13; corra para faixa segura.
+  - Piano → `key`: 3–6 teclas caindo em cascata (espaçamento `104+26*power` a partir do X do jogador, com wrap-around), cada tecla aterrissando numa nota real, queda `760+280*power` px/s, dano 7–13; passe pelos vãos.
   - Vocal → `orb`: 1–3 orbes de vibrato homing lentos (`85+65*power` px/s, vida 4,5 s, dano 9–14), nascem da boca do chefe, perseguem o jogador e **são cortáveis pela espada** (`updatePlayer`).
 - **Telegrafo**: `drawBossHazards` desenha o aviso e o golpe vivo de cada tipo (anel tracejado + setas "pule"; coluna com setas caindo; faixa com chevrons; equalizador subindo; guia vertical + tecla fantasma + marcador no chão; boca brilhando). Os orbes do chefe pulsam a cada onset do próprio canal (anel de batida) e o instrumento que está devendo o golpe ganha halo durante o aviso.
 - Eventos `bossStrike` (efeitos/partículas em `platformRender` e SFX em `main.ts`).

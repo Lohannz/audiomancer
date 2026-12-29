@@ -53,8 +53,9 @@ function smoothCentered(values: Float64Array, radius: number): Float64Array {
 /**
  * Analisa o áudio inteiro (mono, em ANALYSIS_SAMPLE_RATE) numa Timeline.
  * Passada única, offline, determinística. Sem DOM/Web Audio.
+ * `bands: false` pula a leitura dos canais por frequência, que os stems vão substituir de qualquer jeito.
  */
-export function analyzeAudio(samples: Float32Array, sampleRate: number, duration?: number): Timeline {
+export function analyzeAudio(samples: Float32Array, sampleRate: number, duration?: number, bands = true): Timeline {
   const sr = sampleRate;
   const dur = duration ?? samples.length / sr;
   const fps = sr / HOP;
@@ -131,13 +132,13 @@ export function analyzeAudio(samples: Float32Array, sampleRate: number, duration
   const beats: Record<ChannelId, Beat[]> = { drummer: [], basser: [], guiter: [], synth: [], vox: [], piano: [] };
   const active = {} as Record<ChannelId, Uint8Array>;
   const onset = {} as Record<ChannelId, Float64Array>;
-  const energyIndex = new EnergyIndex(samples, sr);
+  const energyIndex = new EnergyIndex(bands ? samples : samples.subarray(0, 0), sr);
   for (const c of CHANNEL_IDS) {
     const inten = new Float64Array(frameCount);
     intensity[c] = inten;
     active[c] = new Uint8Array(frameCount);
     onset[c] = new Float64Array(frameCount);
-    if (c === 'piano') continue;
+    if (c === 'piano' || !bands) continue;
     // na mistura, bateria = ataque de banda LARGA: acima dos graves e com limiar alto,
     // para nota de baixo não contar
     const range = c === 'drummer' ? { fMin: 140, threshold: 0.55, gate: 0.05 } : { fMin: BANDS[c][0], fMax: BANDS[c][1] };

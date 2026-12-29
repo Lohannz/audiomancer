@@ -1,11 +1,13 @@
-import { ANALYSIS_SAMPLE_RATE, frameAt, sectionAt, signatureOf } from '../core/analysis';
+import { ANALYSIS_SAMPLE_RATE, signatureOf } from '../core/analysis';
 import { createDemoTrack } from '../core/demo-track';
+import { MusicClock } from '../core/musicClock';
+import { beatsOf, pulseAt } from '../core/rhythm';
 import { ENEMIES, ENEMY_ORDER } from '../core/enemies';
 import { ABILITIES, ABILITY_ORDER, RELIC_ORDER } from '../core/platformWorld';
 import {
   createBossGame,
   createPlatformGame,
-  currentRoom,
+  resyncMusic,
   setSandboxClass,
   stepPlatform,
   type PlatformEvent,
@@ -14,16 +16,9 @@ import {
 import { createGame, stepGame, type GameState, type SimEvent } from '../core/sim';
 import { MOVESET } from '../core/movesetConfig';
 import { STEM_SAMPLE_RATE, type StemMap } from '../core/stemAnalysis';
-import { CHANNEL_IDS, type ChannelId, type Timeline } from '../core/types';
-import {
-  detectWebGpu,
-  separateStems,
-  type SeparationProgress,
-  type SeparationResult,
-} from '../ml/demucsClient';
-import type { DemucsBackend } from '../ml/demucsTypes';
-import { resampleMono } from '../ml/fft';
-import { analyze } from './analysisClient';
+import type { ChannelId, Timeline } from '../core/types';
+import { separateStems, supportsWebGpu, type SeparationProgress, type SeparationResult } from '../ml/demucsClient';
+import { analyzeMix, analyzeStems } from './analysisClient';
 import { AudioEngine, decodeAudioFile, type DecodedStereo } from './audio';
 import {
   deleteTrackFromLibrary,
@@ -36,9 +31,10 @@ import {
   type LibraryMeta,
 } from './library';
 import { Input } from './input';
-import { PlatformHud } from './platformHud';
+import { BOSS_DODGE, Hud, SECTION_LABEL, fmtTime } from './hud';
 import { PlatformRenderer } from './platformRender';
 import { Renderer } from './render';
+import { settings, updateSettings } from './settings';
 import '../style.css';
 
 type Phase = 'menu' | 'loading' | 'arm' | 'playing' | 'paused' | 'ended';
@@ -50,18 +46,14 @@ function isPlatformMode(m: Mode): boolean {
 }
 
 const DT = 1 / 60;
-const SECTION_LABEL: Record<string, string> = {
-  respiro: 'RESPIRO',
-  pulso: 'PULSO',
-  ataque: 'ATAQUE',
-  climax: 'CLÍMAX',
-};
-
 const canvas = document.getElementById('stage') as HTMLCanvasElement;
 const overlay = document.getElementById('overlay') as HTMLElement;
 const renderer = new Renderer(canvas);
 const platformRenderer = new PlatformRenderer(canvas);
-const platformHud = new PlatformHud();
+const hud = new Hud((px) => {
+  platformRenderer.setTopInset(px);
+  renderer.setTopInset(px);
+});
 const input = new Input(canvas);
 
 let mode: Mode = 'platform';
@@ -70,14 +62,15 @@ let audio: AudioEngine | null = null;
 let timeline: Timeline | null = null;
 let currentSamples: Float32Array | null = null;
 let currentName = '';
+/** ID na biblioteca da música que está na memória. */
+let currentId: string | null = null;
 let seedBase = 0x5eed;
 let attempts = 0;
 let game: GameState | null = null;
 let pstate: PlatformState | null = null;
 let lastFrame = performance.now();
-let stepAcc = 0;
-/** Envelope de transientes do Drummer no laboratório (abre/fecha o gate do áudio isolado). */
-let sandboxBeatEnv = 0;
+/** Relógio da partida: transforma a posição do som em passos exatos da simulação. */
+let clock = new MusicClock(1 / 60, 0);
 
 /** Stems do Demucs → áudio por classe do jogo (Synth = other + piano já somados em `other`). */
 function stemsToChannelAudio(map: StemMap): Partial<Record<ChannelId, Float32Array>> {
@@ -101,62 +94,10 @@ function syncSandboxIsolation(): void {
   if (!audio) return;
   const cls = mode === 'sandbox' && pstate?.sandbox ? pstate.sandboxClass : null;
   audio.setIsolation(cls);
-  if (cls !== 'drummer') sandboxBeatEnv = 0;
-}
-
-// ---------- HUD ----------
-const hud = document.createElement('div');
-hud.id = 'hud';
-hud.className = 'hud hidden';
-hud.innerHTML = `
-  <div class="hud-top">
-    <div class="hud-panel hud-left">
-      <div class="hud-track"><span class="track-dot"></span><span id="hud-track-name"></span></div>
-      <div class="hp-row">
-        <div class="hp-bar"><div id="hud-hp-fill" class="hp-fill"></div></div>
-        <span id="hud-hp-text" class="hp-text">100</span>
-      </div>
-      <div class="score-row"><span class="lbl">PONTOS</span> <b id="hud-score">0</b> <span id="hud-combo" class="combo"></span></div>
-    </div>
-    <div class="hud-panel hud-right">
-      <div id="hud-section" class="section-pill">PULSO</div>
-      <div id="hud-time" class="hud-time">0:00 / 0:00</div>
-      <div id="hud-kills" class="hud-kills">0 abates</div>
-    </div>
-  </div>
-  <div class="hud-bottom">
-    <div class="hud-channels" id="hud-channels"></div>
-    <div class="hud-hint">WASD mover · mouse mirar/atirar · Espaço dash · Esc pausar</div>
-  </div>
-`;
-document.body.appendChild(hud);
-const hudTrack = hud.querySelector('#hud-track-name') as HTMLElement;
-const hudHpFill = hud.querySelector('#hud-hp-fill') as HTMLElement;
-const hudHpText = hud.querySelector('#hud-hp-text') as HTMLElement;
-const hudScore = hud.querySelector('#hud-score') as HTMLElement;
-const hudCombo = hud.querySelector('#hud-combo') as HTMLElement;
-const hudSection = hud.querySelector('#hud-section') as HTMLElement;
-const hudTime = hud.querySelector('#hud-time') as HTMLElement;
-const hudKills = hud.querySelector('#hud-kills') as HTMLElement;
-const channelEls = new Map<string, { root: HTMLElement; fill: HTMLElement }>();
-const channelsWrap = hud.querySelector('#hud-channels') as HTMLElement;
-for (const c of ENEMY_ORDER) {
-  const def = ENEMIES[c];
-  const root = document.createElement('div');
-  root.className = 'channel';
-  root.style.setProperty('--c', def.color);
-  root.innerHTML = `<div class="ch-head"><span class="ch-dot"></span><span class="ch-name">${def.label}</span><span class="ch-state">—</span></div><div class="ch-bar"><div class="ch-fill"></div></div>`;
-  channelsWrap.appendChild(root);
-  channelEls.set(c, { root, fill: root.querySelector('.ch-fill') as HTMLElement });
 }
 
 // ---------- helpers ----------
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-function fmtTime(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-}
 
 function ensureAudio(): AudioEngine {
   if (!audio) audio = new AudioEngine();
@@ -175,10 +116,8 @@ function hashName(name: string): number {
 function setPhase(p: Phase): void {
   phase = p;
   canvas.style.cursor = p === 'playing' && mode === 'arena' ? 'none' : 'default';
-  const overlayOwns = p === 'menu' || p === 'loading' || p === 'arm' || p === 'ended';
-  hud.classList.toggle('hidden', mode !== 'arena' || overlayOwns);
-  platformHud.setVisible(isPlatformMode(mode) && (p === 'playing' || p === 'paused'));
-  sandboxPanel.classList.toggle('hidden', !(mode === 'sandbox' && p === 'playing'));
+  input.active = p === 'playing';
+  hud.setVisible(p === 'playing' || p === 'paused');
 }
 
 function hideOverlay(): void {
@@ -186,187 +125,145 @@ function hideOverlay(): void {
   overlay.innerHTML = '';
 }
 
-function classChips(): string {
-  return ENEMY_ORDER.map((c) => {
-    const d = ENEMIES[c];
-    return `<div class="chip" style="--c:${d.color}"><span class="chip-dot"></span><b>${d.label}</b><span>${d.blurb}</span></div>`;
-  }).join('');
-}
-
-// ---------- painel do modo teste (laboratório de classes) ----------
-const ISO_RANGE: Record<ChannelId, string> = {
-  basser: 'graves 30–200 Hz',
-  guiter: 'médios 250–820 Hz',
-  synth: 'médio-agudo 800–2500 Hz',
-  vox: 'agudos 2500–9500 Hz',
-  drummer: 'percussão/transientes',
-  piano: 'teclas 250–4000 Hz',
-};
-const sandboxPanel = document.createElement('div');
-sandboxPanel.id = 'sandbox-panel';
-sandboxPanel.className = 'sandbox-panel hidden';
-sandboxPanel.innerHTML = `
-  <div class="sandbox-head"><b>MODO TESTE</b><span>uma classe por vez · sem tomar dano · todos os sigilos</span></div>
-  <div class="sandbox-classes" id="sandbox-classes"></div>
-  <div class="sandbox-info" id="sandbox-info"></div>
-`;
-document.body.appendChild(sandboxPanel);
-const sandboxClassesEl = sandboxPanel.querySelector('#sandbox-classes') as HTMLElement;
-const sandboxInfoEl = sandboxPanel.querySelector('#sandbox-info') as HTMLElement;
-const sandboxButtons = new Map<ChannelId, HTMLButtonElement>();
-let sandboxNoneBtn: HTMLButtonElement | null = null;
-
-function buildSandboxButtons(): void {
-  ENEMY_ORDER.forEach((c, idx) => {
-    const def = ENEMIES[c];
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'sandbox-btn';
-    btn.dataset.cls = c;
-    btn.style.setProperty('--c', def.color);
-    btn.title = def.blurb;
-    btn.innerHTML = `<kbd>${idx + 1}</kbd><span class="sb-dot"></span><b>${def.label}</b>`;
-    btn.addEventListener('click', () => pickSandboxClass(c));
-    sandboxClassesEl.appendChild(btn);
-    sandboxButtons.set(c, btn);
-  });
-  const none = document.createElement('button');
-  none.type = 'button';
-  none.className = 'sandbox-btn none';
-  none.innerHTML = `<kbd>0</kbd><b>Nenhuma</b>`;
-  none.addEventListener('click', () => pickSandboxClass(null));
-  sandboxClassesEl.appendChild(none);
-  sandboxNoneBtn = none;
-}
-buildSandboxButtons();
-
-/** Clique no painel ou atalho 1–5 / 0: seleciona a classe (recoloca a cena do zero). */
+// ---------- modo teste (laboratório de classes) ----------
+/** Clique na faixa do topo ou atalho 1–6 / 0: seleciona a classe (recoloca a cena do zero). */
 function pickSandboxClass(cls: ChannelId | null): void {
   if (!pstate || !pstate.sandbox) return;
   setSandboxClass(pstate, cls);
   updateSandboxPanel();
   syncSandboxIsolation();
 }
+hud.strip.onPick = (cls) => pickSandboxClass(pstate?.sandboxClass === cls ? null : cls);
 
+/** Linha abaixo das faixas: o que está tocando e por que pode estar em silêncio. */
 function updateSandboxPanel(): void {
   if (!pstate || !pstate.sandbox) return;
-  const sig = signatureOf(pstate.timeline);
-  const active = pstate.sandboxClass;
-  ENEMY_ORDER.forEach((c, idx) => {
-    const btn = sandboxButtons.get(c);
-    if (!btn) return;
-    const def = ENEMIES[c];
-    const isSig = c === sig.cls;
-    btn.classList.toggle('active', c === active);
-    btn.classList.toggle('is-sig', isSig);
-    btn.innerHTML = `<kbd>${idx + 1}</kbd><span class="sb-dot"></span><b>${def.label}</b>${
-      isSig ? '<em class="sb-sig" title="classe assinatura da música">★</em>' : ''
-    }`;
-  });
-  sandboxNoneBtn?.classList.toggle('active', active === null);
-  const sigDef = ENEMIES[sig.cls];
-  const sigLine = `<span class="sb-sig-line">★ assinatura da música: <b style="color:${sigDef.color}">${sigDef.label}</b>${
-    sig.vocal ? ' (voz sintetizada)' : ''
-  } — no jogo normal só ela nasce como elite</span>`;
+  const cls = pstate.sandboxClass;
+  if (!cls) {
+    hud.setLab('<span>Música inteira, sala vazia. Clique numa faixa ou tecle 1 a 6 para isolar um instrumento.</span>');
+    return;
+  }
+  const def = ENEMIES[cls];
   const ai = analysisSource === 'ai';
-  if (active) {
-    const def = ENEMIES[active];
-    const isSig = active === sig.cls;
-    let audioNote: string;
-    if (ai) {
-      audioNote = `áudio: só o stem de ${def.label} separado por IA (Demucs) — as outras classes somem de verdade`;
-    } else if (active === 'drummer') {
-      audioNote = 'áudio: só a percussão (gate de transientes no ritmo) — as outras classes somem';
-    } else {
-      audioNote = `áudio: só ${def.label} por filtro de banda (${ISO_RANGE[active]}) — as outras classes somem`;
-    }
-    const silent = ai && pstate ? !pstate.timeline.frames.some((f) => f.active[active]) : false;
-    const silentNote = silent
-      ? `<span class="sb-blurb">Esta música não tem ${def.label} audível no stem — a classe fica parada e o áudio fica em silêncio (é o esperado).</span>`
-      : '';
-    sandboxInfoEl.innerHTML = `<span class="sb-cur" style="--c:${def.color}"><i></i><b>${def.label}</b>${
-      isSig ? ' ★ classe assinatura' : ''
-    }</span><span class="sb-blurb">${def.blurb}.</span><span class="sb-audio">${audioNote}</span>${silentNote}${sigLine}`;
-  } else {
-    const how = ai
-      ? 'A música foi separada em 6 stems por IA (Demucs) — escolha uma classe e o jogo toca só o stem do instrumento dela.'
-      : 'Sem stems de IA, a música é filtrada por banda de frequência ao escolher a classe. Se o canal da classe calar, um metrônomo de 0,5 s a mantém em movimento.';
-    const fallback = aiFallbackNote ? `<span class="sb-blurb">${aiFallbackNote}.</span>` : '';
-    sandboxInfoEl.innerHTML = `<span class="sb-blurb">Escolha uma classe acima (ou tecle 1–6) para ver o moveset dela isolado: as outras classes somem do áudio. “Nenhuma” (0) = música completa, sala vazia. ${how}</span>${fallback}${sigLine}`;
+  const note =
+    beatsOf(pstate.timeline, cls).length === 0
+      ? ai
+        ? `Esta música não tem ${def.label}. O silêncio e a classe parada são o resultado certo.`
+        : `Não achei ${def.label} nesta música; a classe segue um metrônomo de 0,5 s.`
+      : ai
+        ? `Você ouve só ${def.label}, separado por IA. Quando ele cala, a classe para.`
+        : `Você ouve ${def.label} por filtro de frequência, então outros instrumentos podem vazar.`;
+  hud.setLab(
+    `<b style="color:${def.color}">${def.label}${cls === signatureOf(pstate.timeline).cls ? ' ★' : ''}</b><span>${note}</span>${
+      aiFallbackNote ? `<span class="warn">${escapeHtml(aiFallbackNote)}</span>` : ''
+    }`,
+  );
+}
+
+// ---------- opções ----------
+function settingsHtml(): string {
+  const slider = (id: string, label: string, v: number) =>
+    `<label class="opt">${label}<input type="range" min="0" max="100" step="5" value="${Math.round(v * 100)}" data-opt="${id}" /></label>`;
+  return `<div class="opts">${slider('music', 'Música', settings.music)}${slider('sfx', 'Efeitos', settings.sfx)}
+    <label class="opt check"><input type="checkbox" data-opt="reduceFx" ${settings.reduceFx ? 'checked' : ''} />Reduzir clarões e tremor</label></div>`;
+}
+
+function bindSettings(): void {
+  for (const el of overlay.querySelectorAll<HTMLInputElement>('[data-opt]')) {
+    el.addEventListener('input', () => {
+      if (el.dataset.opt === 'reduceFx') updateSettings({ reduceFx: el.checked });
+      else updateSettings({ [el.dataset.opt as 'music' | 'sfx']: Number(el.value) / 100 });
+      audio?.applyVolumes();
+    });
   }
 }
 
+const KEYS_PLATFORM: [string, string][] = [
+  ['A D', 'andar'],
+  ['Espaço', 'pular, segure para planar'],
+  ['Shift', 'investida'],
+  ['X ou clique', 'espada'],
+  ['C', 'rajada, com a barra cheia'],
+  ['Esc', 'pausar'],
+];
+const KEYS_ARENA: [string, string][] = [
+  ['W A S D', 'mover'],
+  ['Mouse', 'mirar e atirar'],
+  ['Espaço', 'dash'],
+  ['Esc', 'pausar'],
+];
+
+function keysHtml(): string {
+  return `<dl class="keys">${(mode === 'arena' ? KEYS_ARENA : KEYS_PLATFORM)
+    .map(([k, what]) => `<div><dt><kbd>${k}</kbd></dt><dd>${what}</dd></div>`)
+    .join('')}</dl>`;
+}
+
 // ---------- screens ----------
-const MODE_COPY: Record<Mode, { eyebrow: string; tagline: string; controls: string; demo: string }> = {
+const MODES: Record<Mode, { name: string; about: string; demo: string }> = {
   platform: {
-    eyebrow: 'plataforma metroidvania rítmico',
-    tagline:
-      'Sua música é o mundo e toca <b>inteira</b>, do início ao fim, sem parar. Cada seção vira uma <b>sala</b>, e cada monstro executa seu <b>moveset</b> no ritmo do <b>canal do instrumento dele</b> — leia a música para prever os golpes. Colete os sigilos para abrir os portais.',
-    controls:
-      'A/D ou setas mover · W/Espaço pular (segure para planar) · Shift investida (direção das setas; volta ao tocar o chão) · X espada · C rajada explosiva (barra cheia; projéteis até as laterais) · mouse mirar + clique espada · Esc pausar',
-    demo: '▶ Jogar faixa demo',
-  },
-  arena: {
-    eyebrow: 'arena rítmica procedural',
-    tagline:
-      'Sua música é a fase. Cada monstro se move no ritmo do <b>seu instrumento</b> — e você lê a música para ler o perigo. O jogador é livre: anda, mira, atira e dá dash.',
-    controls: 'WASD mover · Mouse mirar e atirar · Espaço / Shift dash · Esc pausar',
-    demo: '▶ Tocar faixa demo',
+    name: 'Metroidvania',
+    about: 'Cada seção da música é uma sala, e cada monstro ataca na batida do próprio instrumento. Pegue os sigilos para abrir os portais.',
+    demo: 'Jogar com a faixa demo',
   },
   boss: {
-    eyebrow: 'boss rítmico · a música é o chefe',
-    tagline:
-      'Um <b>único chefe</b>: <b>A Música</b>. As <b>fases são as seções da faixa</b> e cada um dos 6 instrumentos orbita o corpo do chefe e ataca nas <b>batidas do próprio canal</b> (Drummer ondas rasteiras, Basser orbes, Guiter crescentes, Synth notas, Vocal vibrato, Piano colunas caindo). Desvie, pule, dê dash e corte com a <b>espada</b> até zerar a vida do chefe. A faixa inteira toca em loop.',
-    controls:
-      'A/D ou setas mover · W/Espaço pular (2º pulo no ar; segure para planar) · Shift investida (direção das setas; volta ao tocar o chão) · X espada · C rajada explosiva (barra cheia; projéteis até as laterais) · quicar no chefe reseta investida e pulo duplo · mouse mirar + clique espada · Esc pausar',
-    demo: '▶ Enfrentar o chefe (faixa demo)',
+    name: 'Boss',
+    about: 'O chefe é a música. Os seis instrumentos orbitam o corpo dele, e cada golpe cai numa batida que você ouve. Ataque nos respiros entre as frases.',
+    demo: 'Enfrentar a faixa demo',
+  },
+  arena: {
+    name: 'Arena',
+    about: 'Sobreviva à música do início ao fim. Vista de cima, com tiro e dash; os inimigos entram com os instrumentos.',
+    demo: 'Jogar com a faixa demo',
   },
   sandbox: {
-    eyebrow: 'laboratório de classes · modo teste',
-    tagline:
-      'Veja cada classe <b>isoladamente</b>, com todos os sigilos, <b>sem tomar dano</b> e com o <b>áudio isolado</b>: ao escolher uma classe, a música passa a tocar só o canal dela e as outras somem. A classe executa o moveset em ciclo — no ritmo do canal ou, se o canal calar, num metrônomo de 0,5 s. A <b>classe assinatura</b> da música aparece com ★.',
-    controls:
-      'No jogo: clique numa classe (ou tecle 1–6, 0 = nenhuma/mix completo) · A/D mover · W/Espaço pular (segure para planar) · Shift investida (direção das setas; volta ao tocar o chão) · X espada · C rajada explosiva (barra cheia; projéteis até as laterais) · mouse mirar + clique espada · Esc pausar',
-    demo: '▶ Abrir laboratório com a faixa demo',
+    name: 'Modo teste',
+    about: 'Escolha um instrumento: só ele toca e só a classe dele aparece. Você não toma dano, e o jogo mostra cada golpe e o motivo dele.',
+    demo: 'Testar com a faixa demo',
   },
 };
 
 function showMenu(errorText?: string): void {
   setPhase('menu');
   overlay.classList.remove('hidden');
-  const copy = MODE_COPY[mode];
+  const copy = MODES[mode];
+  const say = (c: ChannelId) => (mode === 'boss' ? `Para escapar: ${BOSS_DODGE[c]}` : ENEMIES[c].blurb);
   overlay.innerHTML = `
     <div class="screen menu">
-      <div class="mode-tabs" role="tablist">
-        <button class="mode-tab ${mode === 'platform' ? 'active' : ''}" data-mode="platform" role="tab" aria-selected="${mode === 'platform'}">Metroidvania</button>
-        <button class="mode-tab ${mode === 'arena' ? 'active' : ''}" data-mode="arena" role="tab" aria-selected="${mode === 'arena'}">Arena rítmica</button>
-        <button class="mode-tab ${mode === 'boss' ? 'active' : ''}" data-mode="boss" role="tab" aria-selected="${mode === 'boss'}">Boss</button>
-        <button class="mode-tab ${mode === 'sandbox' ? 'active' : ''}" data-mode="sandbox" role="tab" aria-selected="${mode === 'sandbox'}">Modo teste</button>
+      <h1>Audiomancer</h1>
+      <div class="mode-tabs" role="tablist">${(Object.keys(MODES) as Mode[])
+        .map((m) => `<button class="mode-tab" data-mode="${m}" role="tab" aria-selected="${m === mode}">${MODES[m].name}</button>`)
+        .join('')}</div>
+      <p class="about">${copy.about}</p>
+      ${errorText ? `<div class="menu-error" role="alert">${errorText}</div>` : ''}
+      <div class="menu-cols">
+        <section class="load">
+          ${
+            timeline && currentSamples
+              ? `<button class="btn primary again" id="again-btn">Jogar “${escapeHtml(currentName)}”</button>`
+              : ''
+          }
+          <div class="drop" id="drop">
+            <b>Solte uma música aqui</b>
+            <label class="btn primary">Escolher arquivos<input type="file" id="file-input" accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.opus" multiple hidden /></label>
+            <span>MP3, WAV, OGG, M4A, FLAC ou OPUS. O arquivo não sai do seu computador.</span>
+          </div>
+          <button class="btn ghost" id="demo-btn">${copy.demo}</button>
+          <p class="fine">${
+            supportsWebGpu()
+              ? 'Uma IA local separa a música em seis instrumentos. O modelo (116 MB) baixa só na primeira vez.'
+              : 'Este navegador não tem WebGPU, então os instrumentos são lidos por frequência. Na lista ao lado, “IA” separa pelo processador: funciona, mas leva uns 20 minutos por música.'
+          }</p>
+        </section>
+        <section class="library" id="library"></section>
       </div>
-      <div class="eyebrow">${copy.eyebrow}</div>
-      <h1>Audio<span>mancer</span></h1>
-      <p class="tagline">${copy.tagline}</p>
-      ${errorText ? `<div class="menu-error">${errorText}</div>` : ''}
-      <div class="drop" id="drop">
-        <div class="drop-icon">♫</div>
-        <div class="drop-text"><b>Arraste um ou vários MP3, WAV ou OGG aqui</b><span>ou</span></div>
-        <label class="btn ghost">Escolher arquivos<input type="file" id="file-input" accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac,.opus" multiple hidden /></label>
-        <div class="drop-note">análise 100% local — seu arquivo não sai do navegador · várias músicas de uma vez entram na biblioteca</div>
-      </div>
-      ${
-        mode !== 'arena'
-          ? `<div class="ai-note">Com WebGPU, seu arquivo é separado em <b>6 stems por IA</b> (Demucs, grátis e local): cada classe reage só ao próprio instrumento e o modo teste toca só o stem escolhido. O modelo (~116 MB) baixa uma vez e fica em cache. Sem WebGPU (ou na demo), a análise usa bandas de frequência.</div>`
-          : ''
-      }
-      <div class="actions">
-        <button class="btn primary" id="demo-btn">${copy.demo}</button>
-        <span class="hint">64 s sintetizados em código, sem arquivo</span>
-      </div>
-      <div class="library" id="library"><div class="lib-empty">Carregando sua biblioteca…</div></div>
-      <div class="classes">${classChips()}</div>
-      <div class="controls">${copy.controls}</div>
+      <div class="cast">${ENEMY_ORDER.map(
+        (c) => `<div style="--c:${ENEMIES[c].color}"><b>${ENEMIES[c].label}</b><span>${say(c)}</span></div>`,
+      ).join('')}</div>
+      <div class="menu-foot">${keysHtml()}${settingsHtml()}</div>
     </div>`;
 
+  bindSettings();
   for (const tab of overlay.querySelectorAll<HTMLButtonElement>('.mode-tab')) {
     tab.addEventListener('click', () => {
       const m = tab.dataset.mode as Mode;
@@ -375,6 +272,7 @@ function showMenu(errorText?: string): void {
       showMenu(errorText);
     });
   }
+  overlay.querySelector('#again-btn')?.addEventListener('click', () => void playLoaded());
   const demoBtn = overlay.querySelector('#demo-btn') as HTMLButtonElement;
   demoBtn.addEventListener('click', () => void loadDemo());
   const fileInput = overlay.querySelector('#file-input') as HTMLInputElement;
@@ -407,28 +305,27 @@ async function renderLibrary(): Promise<void> {
   }
   if (!overlay.contains(wrap)) return; // o menu já mudou
   const totalMb = items.reduce((acc, m) => acc + m.bytes, 0) / (1024 * 1024);
-  const head = `<div class="lib-head"><b>SUAS MÚSICAS</b><span>${
-    items.length === 0
-      ? 'cada música que você carrega fica salva aqui, com os instrumentos já separados'
-      : `${items.length} ${items.length === 1 ? 'música' : 'músicas'} · ${totalMb.toFixed(0)} MB no navegador`
+  const head = `<div class="lib-head"><h2>Suas músicas</h2><span>${
+    items.length === 0 ? '' : `${items.length} ${items.length === 1 ? 'salva' : 'salvas'}, ${totalMb.toFixed(0)} MB`
   }</span></div>${libraryNote ? `<div class="lib-note">${escapeHtml(libraryNote)}</div>` : ''}`;
   if (items.length === 0) {
-    wrap.innerHTML = `${head}<div class="lib-empty">Nenhuma música salva ainda — arraste um arquivo ou escolha um acima.</div>`;
+    wrap.innerHTML = `${head}<div class="lib-empty">As músicas que você abrir ficam aqui com os instrumentos já separados, prontas para jogar de novo.</div>`;
     return;
   }
   wrap.innerHTML = `${head}<div class="lib-list">${items
     .map(
       (m) => `
     <div class="lib-item">
-      <button class="lib-play" data-id="${escapeHtml(m.id)}" title="Jogar sem separar os instrumentos de novo">
-        <span class="lib-icon">▶</span>
-        <span class="lib-info"><b>${escapeHtml(m.name)}</b><span>${fmtTime(m.duration)} · ${
-          m.hasStems ? '<em class="lib-badge">IA · 6 stems salvos</em>' : 'análise por bandas (sem stems de IA)'
-        }</span></span>
+      <button class="lib-play" data-id="${escapeHtml(m.id)}" title="Jogar">
+        <b>${escapeHtml(m.name)}</b><span>${fmtTime(m.duration)}${m.hasStems ? ', instrumentos separados' : m.hasFile ? ', ainda sem separação' : ', sem separação: solte o arquivo de novo para separar'}</span>
       </button>
-      <button class="lib-redo" data-redo="${escapeHtml(m.id)}" title="${
-        m.hasStems ? 'Separar os instrumentos de novo' : 'Separar os instrumentos com IA'
-      }" aria-label="Separar ${escapeHtml(m.name)} com IA">${m.hasStems ? '↻' : 'IA'}</button>
+      ${
+        m.hasFile
+          ? `<button class="lib-redo" data-redo="${escapeHtml(m.id)}" title="${
+              m.hasStems ? 'Separar os instrumentos de novo' : 'Separar os instrumentos com IA'
+            }" aria-label="Separar ${escapeHtml(m.name)} com IA">${m.hasStems ? '↻' : 'IA'}</button>`
+          : ''
+      }
       <button class="lib-del" data-del="${escapeHtml(m.id)}" title="Remover da biblioteca" aria-label="Remover ${escapeHtml(
         m.name,
       )}">×</button>
@@ -451,6 +348,7 @@ async function renderLibrary(): Promise<void> {
 
 async function playFromLibrary(id: string, separateAgain = false): Promise<void> {
   if (phase === 'loading' || !id) return;
+  if (id === currentId && !separateAgain && (await playLoaded())) return;
   showLoading('Abrindo da sua biblioteca…');
   await sleep(30);
   let item = null;
@@ -463,21 +361,33 @@ async function playFromLibrary(id: string, separateAgain = false): Promise<void>
     showMenu('Não encontrei essa música na biblioteca — tente carregar o arquivo de novo.');
     return;
   }
+  const { name, seed } = item.meta;
   // Já tem stems salvos: pula decodificação e Demucs; toca direto
   if (item.stems && !separateAgain) {
-    await startTrack(item.samples, item.meta.name, item.meta.seed, { preloadedStems: item.stems });
+    await startTrack(item.samples, name, seed, { id, preloadedStems: item.stems });
     return;
   }
-  // Sem stems (importada em lote) ou a pedido (botão IA/↻): separa a partir do áudio salvo.
-  // Ele é mono, então o resultado fica um pouco abaixo de separar o arquivo original em estéreo.
-  const gpu = await detectWebGpu();
-  const canSeparate = gpu || separateAgain;
-  const mono = canSeparate ? resampleMono(item.samples, ANALYSIS_SAMPLE_RATE, STEM_SAMPLE_RATE) : null;
-  await startTrack(item.samples, item.meta.name, item.meta.seed, {
-    stereo: mono ? { left: mono, right: mono, sampleRate: STEM_SAMPLE_RATE } : null,
-    savedId: id,
-    allowCpu: separateAgain,
-    keepSaved: item.stems !== null,
+  if (item.brokenStems) console.warn('Stems salvos ignorados:', item.brokenStems);
+  // Separa sozinha só na primeira vez (importada em lote). Se já foi pulada ou falhou, espera o
+  // jogador pedir: repetir uma espera longa a cada partida é pior que jogar por frequência.
+  if (item.file && (separateAgain || (supportsWebGpu() && !item.meta.aiSkipped))) {
+    try {
+      const decoded = await decodeAudioFile(item.file);
+      await startTrack(decoded.samples, name, seed, {
+        id,
+        stereo: decoded.stereo,
+        file: item.file,
+        allowCpu: separateAgain,
+        keepSaved: item.stems !== null,
+      });
+      return;
+    } catch (err) {
+      console.warn('Arquivo salvo ilegível:', err);
+    }
+  }
+  await startTrack(item.samples, name, seed, {
+    id,
+    note: item.file ? 'instrumentos por frequência; “IA” na biblioteca separa' : 'para separar com IA, solte o arquivo de novo',
   });
 }
 
@@ -502,7 +412,6 @@ function showArm(name: string): void {
   overlay.classList.remove('hidden');
   overlay.innerHTML = `
     <div class="screen card-screen">
-      <div class="eyebrow">música analisada</div>
       <h2>${escapeHtml(name)}</h2>
       <p class="tagline">O navegador pediu um clique para liberar o som.</p>
       <button class="btn primary big" id="arm-btn">▶ Começar</button>
@@ -516,15 +425,17 @@ function showPause(): void {
   overlay.classList.remove('hidden');
   overlay.innerHTML = `
     <div class="screen card-screen">
-      <div class="eyebrow">${mode === 'sandbox' ? 'pausa · modo teste' : 'pausa'}</div>
-      <h2>Respirando…</h2>
-      <p class="tagline">${escapeHtml(currentName)}${mode === 'sandbox' ? ' — ao recomeçar, o laboratório volta para a classe assinatura.' : ''}</p>
+      <h2>Pausa</h2>
+      <p class="tagline">${escapeHtml(currentName)}</p>
       <div class="btn-col">
         <button class="btn primary" id="resume-btn">Continuar</button>
         <button class="btn ghost" id="restart-btn">Recomeçar</button>
         <button class="btn ghost" id="menu-btn">Trocar música</button>
       </div>
+      ${settingsHtml()}
+      ${keysHtml()}
     </div>`;
+  bindSettings();
   (overlay.querySelector('#resume-btn') as HTMLButtonElement).addEventListener('click', () => void resumeGame());
   (overlay.querySelector('#restart-btn') as HTMLButtonElement).addEventListener('click', () => void restartRun());
   (overlay.querySelector('#menu-btn') as HTMLButtonElement).addEventListener('click', () => toMenu());
@@ -540,13 +451,13 @@ function showResult(g: GameState): void {
   overlay.classList.remove('hidden');
   overlay.innerHTML = `
     <div class="screen result ${won ? 'won' : 'lost'}">
-      <div class="eyebrow">${won ? 'você atravessou a música inteira' : 'a música te venceu'}</div>
-      <h2>${won ? 'VITÓRIA' : 'FIM DA LINHA'}</h2>
-      <div class="result-score"><span>PONTOS</span><b>${g.stats.score.toLocaleString('pt-BR')}</b></div>
+      <h2>${won ? 'Vitória' : 'Fim da linha'}</h2>
+      <p class="tagline">${won ? 'Você atravessou a música inteira.' : 'A música venceu desta vez.'}</p>
+      <div class="result-score"><span>Pontos</span><b>${g.stats.score.toLocaleString('pt-BR')}</b></div>
       <div class="result-grid">
         <div><span>Abates</span><b>${g.stats.kills}</b></div>
         <div><span>Precisão</span><b>${accuracy}%</b></div>
-        <div><span>Dano sofrido</span><b>${g.stats.damageTaken}</b></div>
+        <div><span>Dano sofrido</span><b>${Math.round(g.stats.damageTaken)}</b></div>
         <div><span>Tempo</span><b>${fmtTime(g.time)} / ${fmtTime(g.timeline.duration)}</b></div>
       </div>
       <div class="res-chips">${killsChips}</div>
@@ -554,7 +465,7 @@ function showResult(g: GameState): void {
         <button class="btn primary" id="again-btn">Jogar de novo</button>
         <button class="btn ghost" id="menu-btn">Trocar música</button>
       </div>
-      <div class="controls">${escapeHtml(currentName)}</div>
+      <p class="fine">${escapeHtml(currentName)}</p>
     </div>`;
   (overlay.querySelector('#again-btn') as HTMLButtonElement).addEventListener('click', () => void restartRun());
   (overlay.querySelector('#menu-btn') as HTMLButtonElement).addEventListener('click', () => toMenu());
@@ -568,22 +479,20 @@ function showBossResult(state: PlatformState): void {
   overlay.classList.remove('hidden');
   overlay.innerHTML = `
     <div class="screen result ${won ? 'won' : 'lost'}">
-      <div class="eyebrow">${won ? 'você venceu A MÚSICA' : 'A MÚSICA te venceu'}</div>
-      <h2>${won ? 'CHEFE DERROTADO' : 'FIM DA LINHA'}</h2>
-      <div class="result-score"><span>PONTOS</span><b>${state.stats.score.toLocaleString('pt-BR')}</b></div>
+      <h2>${won ? 'Chefe derrotado' : 'Fim da linha'}</h2>
+      <p class="tagline">${won ? 'Você venceu A Música.' : `Você chegou à fase ${boss.phaseIndex + 1} de ${state.timeline.sections.length}: ${SECTION_LABEL[state.timeline.sections[boss.phaseIndex]?.label ?? 'pulso']}.`}</p>
+      <div class="result-score"><span>Pontos</span><b>${state.stats.score.toLocaleString('pt-BR')}</b></div>
       <div class="result-grid">
-        <div><span>Fase alcançada</span><b>${boss.phaseIndex + 1} / ${state.timeline.sections.length}</b></div>
         <div><span>Vida do chefe</span><b>${Math.ceil(boss.hp)} / ${boss.maxHp}</b></div>
-        <div><span>Dano sofrido</span><b>${state.stats.damageTaken}</b></div>
+        <div><span>Dano sofrido</span><b>${Math.round(state.stats.damageTaken)}</b></div>
         <div><span>Precisão</span><b>${accuracy}%</b></div>
         <div><span>Tempo</span><b>${fmtTime(state.time)}</b></div>
-        <div><span>Música</span><b>${fmtTime(state.timeline.duration)}</b></div>
       </div>
       <div class="btn-row">
         <button class="btn primary" id="again-btn">Lutar de novo</button>
         <button class="btn ghost" id="menu-btn">Trocar música</button>
       </div>
-      <div class="controls">${escapeHtml(currentName)}</div>
+      <p class="fine">${escapeHtml(currentName)}</p>
     </div>`;
   (overlay.querySelector('#again-btn') as HTMLButtonElement).addEventListener('click', () => void restartRun());
   (overlay.querySelector('#menu-btn') as HTMLButtonElement).addEventListener('click', () => toMenu());
@@ -613,15 +522,15 @@ function showPlatformResult(state: PlatformState): void {
   overlay.classList.remove('hidden');
   overlay.innerHTML = `
     <div class="screen result ${won ? 'won' : 'lost'}">
-      <div class="eyebrow">${won ? 'você atravessou a música inteira' : 'a música te venceu'}</div>
-      <h2>${won ? 'VITÓRIA' : 'FIM DA LINHA'}</h2>
-      <div class="result-score"><span>PONTOS</span><b>${state.stats.score.toLocaleString('pt-BR')}</b></div>
+      <h2>${won ? 'Vitória' : 'Fim da linha'}</h2>
+      <p class="tagline">${won ? 'Você atravessou a música inteira.' : 'A música venceu desta vez.'}</p>
+      <div class="result-score"><span>Pontos</span><b>${state.stats.score.toLocaleString('pt-BR')}</b></div>
       <div class="result-grid">
         <div><span>Salas visitadas</span><b>${state.stats.roomsVisited} / ${state.world.rooms.length}</b></div>
         <div><span>Sigilos</span><b>${state.stats.relics} / ${RELIC_ORDER.length}</b></div>
         <div><span>Abates</span><b>${state.stats.kills}</b></div>
         <div><span>Precisão</span><b>${accuracy}%</b></div>
-        <div><span>Dano sofrido</span><b>${state.stats.damageTaken}</b></div>
+        <div><span>Dano sofrido</span><b>${Math.round(state.stats.damageTaken)}</b></div>
         <div><span>Tempo</span><b>${fmtTime(state.time)}</b></div>
         <div><span>Classe assinatura</span><b style="color:${sigDef.color}">★ ${sigDef.label}${sig.vocal ? ' (voz)' : ''}</b></div>
       </div>
@@ -631,7 +540,7 @@ function showPlatformResult(state: PlatformState): void {
         <button class="btn primary" id="again-btn">Jogar de novo</button>
         <button class="btn ghost" id="menu-btn">Trocar música</button>
       </div>
-      <div class="controls">${escapeHtml(currentName)}</div>
+      <p class="fine">${escapeHtml(currentName)}</p>
     </div>`;
   (overlay.querySelector('#again-btn') as HTMLButtonElement).addEventListener('click', () => void restartRun());
   (overlay.querySelector('#menu-btn') as HTMLButtonElement).addEventListener('click', () => toMenu());
@@ -704,7 +613,8 @@ async function importFiles(files: File[], rejected: number): Promise<void> {
     try {
       const id = trackId(file.name, file.size);
       const existing = await getLibraryMeta(id);
-      if (existing) {
+      // salva por uma versão antiga, sem instrumentos nem arquivo: aproveita para guardar o arquivo
+      if (existing && (existing.hasStems || existing.hasFile)) {
         skipped++;
         continue;
       }
@@ -720,6 +630,7 @@ async function importFiles(files: File[], rejected: number): Promise<void> {
         seed: hashName(file.name + file.size),
         samples: decoded.samples,
         stems: null,
+        file,
       });
       saved++;
     } catch (err) {
@@ -735,7 +646,7 @@ async function importFiles(files: File[], rejected: number): Promise<void> {
   libraryNote =
     parts.join(' · ') +
     (saved > 0
-      ? '. Clique em uma música para jogar; use "IA" (ou ↻) para separar os instrumentos depois.'
+      ? '. Clique em uma música para jogar: os instrumentos são separados na primeira vez.'
       : '.');
   showMenu();
 }
@@ -754,13 +665,14 @@ async function loadFile(file: File): Promise<void> {
   // Já está na biblioteca COM os instrumentos separados? Toca na hora, sem Demucs de novo.
   try {
     if (librarySupported()) {
+      if (id === currentId && analysisSource === 'ai' && (await playLoaded())) return;
       const meta = await getLibraryMeta(id);
       if (meta?.hasStems) {
         showLoading(`Abrindo “${escapeHtml(file.name)}” da biblioteca…`);
         await sleep(30);
         const saved = await loadTrackFromLibrary(id);
-        if (saved) {
-          await startTrack(saved.samples, saved.meta.name, saved.meta.seed, { preloadedStems: saved.stems });
+        if (saved?.stems) {
+          await startTrack(saved.samples, saved.meta.name, saved.meta.seed, { id, preloadedStems: saved.stems });
           return;
         }
       }
@@ -773,8 +685,9 @@ async function loadFile(file: File): Promise<void> {
   try {
     const decoded = await decodeAudioFile(file);
     await startTrack(decoded.samples, file.name, hashName(file.name + file.size), {
+      id,
       stereo: decoded.stereo,
-      savedId: id,
+      file,
     });
   } catch (err) {
     showMenu(err instanceof Error ? escapeHtml(err.message) : 'Não consegui carregar esse arquivo.');
@@ -782,22 +695,16 @@ async function loadFile(file: File): Promise<void> {
 }
 
 // ---------- separação por IA (Demucs 6 stems via WebGPU) ----------
-function showSeparationUi(cpu: boolean): void {
+function showSeparationUi(): void {
   setPhase('loading');
   overlay.classList.remove('hidden');
   overlay.innerHTML = `
     <div class="screen loading sep-screen">
-      <div class="eyebrow">separação por IA · roda no seu navegador</div>
-      <h2>Ouvindo os instrumentos…</h2>
+      <h2>Separando os instrumentos</h2>
       <div class="sep-track"><div class="sep-fill" id="sep-fill"></div></div>
       <div class="loading-text" id="sep-detail">Preparando o modelo Demucs…</div>
-      <p class="tagline sep-note">O Demucs separa a música em <b>6 stems</b> (bateria, baixo, outros, voz, guitarra e piano): é isso que faz cada classe reagir só ao próprio instrumento e o modo teste tocar só o stem escolhido. O modelo (~116 MB, Demucs MIT) baixa uma vez e fica em cache — o áudio não sai do seu computador.</p>
-      ${
-        cpu
-          ? '<p class="tagline sep-note"><b>Rodando na CPU (WASM):</b> é bem mais lento que na WebGPU — deixe rodar ou pule para a análise por frequência.</p>'
-          : ''
-      }
-      <div class="btn-row"><button class="btn ghost" id="sep-skip">Pular e jogar com análise por frequência</button></div>
+      <p class="fine">A IA roda no seu computador e a música não sai dele. Depois de separada, ela fica salva e abre na hora.</p>
+      <div class="btn-row"><button class="btn ghost" id="sep-skip">Pular e ler por frequência</button></div>
     </div>`;
 }
 
@@ -812,15 +719,14 @@ function updateSepProgress(p: SeparationProgress): void {
 }
 
 /** Roda a separação com tela de progresso + botão de pular. Devolve null se pulada/falhou. */
-function runSeparationWithUi(
-  stereo: DecodedStereo,
-  plan: readonly DemucsBackend[],
-): Promise<SeparationResult | null> {
-  showSeparationUi(plan.includes('wasm'));
-  const job = separateStems(stereo.left, stereo.right, updateSepProgress, { plan });
-  return new Promise<SeparationResult | null>((resolve) => {
+/** Devolve os stems ou, em texto, por que a música vai sem eles. */
+function runSeparationWithUi(stereo: DecodedStereo): Promise<SeparationResult | string> {
+  showSeparationUi();
+  // sem WebGPU só se chega aqui a pedido do jogador, e aí é a CPU mesmo
+  const job = separateStems(stereo.left, stereo.right, updateSepProgress, supportsWebGpu() ? undefined : ['wasm']);
+  return new Promise<SeparationResult | string>((resolve) => {
     let finished = false;
-    const finish = (v: SeparationResult | null) => {
+    const finish = (v: SeparationResult | string) => {
       if (finished) return;
       finished = true;
       resolve(v);
@@ -828,135 +734,116 @@ function runSeparationWithUi(
     const skip = overlay.querySelector('#sep-skip') as HTMLButtonElement | null;
     skip?.addEventListener('click', () => {
       job.cancel();
-      finish(null);
+      finish('separação pulada; “IA” na biblioteca separa depois');
     });
     job.promise.then((res) => finish(res)).catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn('Separação por IA falhou; usando análise por frequência:', msg);
-      aiFallbackNote = `IA indisponível (${msg}) — usando análise por frequência`;
-      finish(null);
+      finish(`a separação por IA falhou (${msg})`);
     });
   });
 }
 
 interface StartOpts {
-  /** Estéreo 44,1 kHz do arquivo recém-decodificado (entrada do Demucs). */
+  /** ID na biblioteca (null = demo). */
+  id?: string | null;
+  /** Estéreo 44,1 kHz do arquivo decodificado (entrada do Demucs). */
   stereo?: DecodedStereo | null;
+  /** Arquivo original, guardado para uma nova separação não perder qualidade. */
+  file?: Blob | null;
   /** Stems já salvos na biblioteca: pula a separação por IA. */
   preloadedStems?: StemMap | null;
-  /** ID da biblioteca para gravar (ou atualizar) a música e os stems ao final. */
-  savedId?: string | null;
-  /** Separa mesmo sem WebGPU, na CPU (lento): só quando o jogador pede. */
+  /** Separa mesmo sem WebGPU, na CPU (~20 min): só quando o jogador pede. */
   allowCpu?: boolean;
   /** Já há stems bons salvos: se a nova separação falhar, não os apaga. */
   keepSaved?: boolean;
+  /** Por que os instrumentos vão ser lidos por frequência. */
+  note?: string | null;
 }
 
-/** Refaz a leitura das batidas a partir dos instrumentos separados (fora da thread da página). */
-async function readStems(base: Timeline, samples: Float32Array, stems: StemMap, stemRate: number): Promise<Timeline> {
-  showLoading('Lendo a batida de cada instrumento…');
-  return analyze({ kind: 'stems', base, samples, stems, rate: ANALYSIS_SAMPLE_RATE, stemRate });
-}
-
-async function startTrack(
-  samples: Float32Array,
-  name: string,
-  baseSeed: number,
-  opts: StartOpts = {},
-): Promise<void> {
+/**
+ * Prepara uma música e começa a partida. Só troca a música carregada no fim: se algo falhar no
+ * meio, a anterior continua pronta para jogar.
+ */
+async function startTrack(samples: Float32Array, name: string, seed: number, opts: StartOpts = {}): Promise<void> {
   if (samples.length < ANALYSIS_SAMPLE_RATE * 3) {
-    showMenu('Música muito curta — precisa de pelo menos 3 segundos.');
+    showMenu('Música curta demais: use uma com pelo menos 3 segundos.');
     return;
   }
-  showLoading('Analisando a música…');
-  await sleep(40);
-  let baseTl: Timeline;
+  // Identificação dos instrumentos: stems salvos > separação por IA (Demucs) > bandas.
+  let stems = opts.preloadedStems ?? null;
+  let note = opts.note ?? null;
+  if (!stems && opts.stereo) {
+    if (supportsWebGpu() || opts.allowCpu) {
+      const res = await runSeparationWithUi(opts.stereo);
+      if (typeof res === 'string') note = res;
+      else {
+        stems = { ...res.stems };
+        console.info(`Demucs (${res.backend}): ${(res.elapsedMs / 1000).toFixed(1)} s, resíduo ${res.residualDb} dB`);
+      }
+    } else note = 'este navegador não tem WebGPU';
+    // Grava ANTES de qualquer outra etapa: a separação é a parte cara e não pode se perder.
+    if (opts.id && librarySupported() && (stems || !opts.keepSaved)) {
+      await saveOpened(opts.id, name, seed, samples, stems, opts.file ?? null);
+    }
+  }
+
+  showLoading(stems ? 'Lendo a batida de cada instrumento…' : 'Analisando a música…');
+  await sleep(20);
+  let tl: Timeline;
   try {
-    baseTl = await analyze({ kind: 'mix', samples, rate: ANALYSIS_SAMPLE_RATE });
+    tl = stems
+      ? await analyzeStems(samples, ANALYSIS_SAMPLE_RATE, stems, STEM_SAMPLE_RATE)
+      : await analyzeMix(samples, ANALYSIS_SAMPLE_RATE);
   } catch {
     showMenu('Não consegui analisar este áudio.');
     return;
   }
 
-  // Identificação dos instrumentos: stems salvos > separação por IA (Demucs) > bandas.
-  let finalTl = baseTl;
-  analysisSource = 'bands';
-  aiFallbackNote = null;
-  let stemMap: StemMap | null = null;
-  const stereo = opts.stereo ?? null;
-  if (opts.preloadedStems) {
-    stemMap = opts.preloadedStems;
-    finalTl = await readStems(baseTl, samples, stemMap, STEM_SAMPLE_RATE);
-    analysisSource = 'ai';
-  } else if (stereo) {
-    // WebGPU de verdade (requestAdapter), não só a presença de navigator.gpu.
-    // Sem fallback automático para CPU: WASM só quando o jogador pediu (`allowCpu`).
-    const gpu = await detectWebGpu();
-    if (gpu || opts.allowCpu) {
-      const plan: DemucsBackend[] = gpu ? ['webgpu'] : ['wasm'];
-      const res = await runSeparationWithUi(stereo, plan);
-      if (res) {
-        // uma classe por stem: drums→Drummer, bass→Basser, guitar→Guiter, other→Synth, vocals→Vocal, piano→Piano
-        stemMap = {
-          drums: res.stems.drums,
-          bass: res.stems.bass,
-          other: res.stems.other,
-          vocals: res.stems.vocals,
-          guitar: res.stems.guitar,
-          piano: res.stems.piano,
-        };
-        finalTl = await readStems(baseTl, samples, stemMap, res.sampleRate);
-        analysisSource = 'ai';
-        console.info(
-          `Demucs (${res.backend}): 6 stems em ${(res.elapsedMs / 1000).toFixed(1)}s, resíduo ${res.residualDb} dB (${res.sampleRate} Hz)`,
-        );
-        if (res.warnings.length > 0) console.warn('Demucs avisos:', res.warnings.join('; '));
-      }
-    } else {
-      aiFallbackNote = 'WebGPU indisponível neste navegador — usando análise por frequência';
-    }
-  } else if (!opts.preloadedStems && opts.savedId) {
-    aiFallbackNote = 'Música salva sem stems de IA — análise por frequência (use o botão "IA" na biblioteca para separar)';
-  }
+  const a = ensureAudio();
+  a.load(samples);
+  a.loadStems(stems ? stemsToChannelAudio(stems) : null, STEM_SAMPLE_RATE);
+  timeline = tl;
+  currentSamples = samples;
+  currentId = opts.id ?? null;
+  currentName = name;
+  seedBase = seed;
+  attempts = 0;
+  analysisSource = stems ? 'ai' : 'bands';
+  aiFallbackNote = stems ? null : note;
+  await playLoaded();
+}
 
-  // Arquivo novo: grava a música + stems na biblioteca para não separar de novo depois.
-  // A biblioteca preserva stems já salvos quando `stems` vem null (não destrutivo).
-  if (opts.savedId && !opts.preloadedStems && librarySupported() && (stemMap || !opts.keepSaved)) {
-    try {
-      showLoading('Salvando na sua biblioteca…');
-      await sleep(20);
-      await saveTrackToLibrary({
-        id: opts.savedId,
-        name,
-        duration: samples.length / ANALYSIS_SAMPLE_RATE,
-        seed: baseSeed,
-        samples,
-        stems: stemMap,
-      });
-      libraryNote = null;
-    } catch (err) {
-      console.warn('Não consegui salvar na biblioteca:', err);
-      libraryNote = 'Não consegui salvar na biblioteca (armazenamento cheio ou bloqueado?). A música ainda vai tocar.';
-    }
+async function saveOpened(
+  id: string,
+  name: string,
+  seed: number,
+  samples: Float32Array,
+  stems: StemMap | null,
+  file: Blob | null,
+): Promise<void> {
+  showLoading('Salvando na sua biblioteca…');
+  await sleep(20);
+  const duration = samples.length / ANALYSIS_SAMPLE_RATE;
+  try {
+    await saveTrackToLibrary({ id, name, duration, seed, samples, stems, file, aiSkipped: !stems });
+    libraryNote = null;
+  } catch (err) {
+    console.warn('Não consegui salvar na biblioteca:', err);
+    libraryNote = 'Não consegui salvar na biblioteca (armazenamento cheio ou bloqueado?). A música ainda vai tocar.';
   }
+}
 
+/** Joga a música que já está na memória, no modo escolhido. Não decodifica, separa nem analisa nada. */
+async function playLoaded(): Promise<boolean> {
+  if (!timeline || !currentSamples) return false;
   const a = ensureAudio();
   await a.resume();
-  a.load(samples);
-  a.loadStems(stemMap ? stemsToChannelAudio(stemMap) : null, STEM_SAMPLE_RATE);
-  timeline = finalTl;
-  currentSamples = samples;
-  currentName = name;
-  seedBase = baseSeed;
-  attempts = 0;
-  hudTrack.textContent = name;
-  platformHud.setTrack(name);
-  platformHud.setAnalysisSource(analysisSource, aiFallbackNote);
-  if (a.state !== 'running') {
-    showArm(name);
-    return;
-  }
-  beginRun();
+  hud.setTrack(currentName);
+  hud.setAnalysisSource(analysisSource, aiFallbackNote);
+  if (a.state !== 'running') showArm(currentName);
+  else beginRun();
+  return true;
 }
 
 async function startPlayback(): Promise<void> {
@@ -975,8 +862,6 @@ function beginRun(): void {
   const seed = (seedBase + attempts * 7919) >>> 0;
   input.resetTransient();
   audio.load(currentSamples);
-  audio.setIsolation(null);
-  stepAcc = 0;
   if (isPlatformMode(mode)) {
     game = null;
     pstate =
@@ -989,19 +874,24 @@ function beginRun(): void {
             sandboxMetronome: analysisSource !== 'ai',
           });
     platformRenderer.reset();
-    // a música inteira toca do início ao fim (em loop completo), sem cortar por sala
-    audio.playLoopAll();
+    hud.setLab(null);
     if (mode === 'sandbox') {
       // começa já mostrando a classe assinatura da música; o painel permite trocar
       setSandboxClass(pstate, signatureOf(timeline).cls);
       updateSandboxPanel();
     }
+    // isola ANTES de tocar: o Modo teste nunca deixa escapar um pedaço da música cheia
     syncSandboxIsolation();
+    clock = new MusicClock(DT, timeline.duration);
+    // a música inteira toca do início ao fim (em loop completo), sem cortar por sala
+    audio.playLoopAll();
   } else {
     pstate = null;
     game = createGame(timeline, { seed });
     renderer.reset();
+    hud.setLab(null);
     audio.setIsolation(null);
+    clock = new MusicClock(DT, 0);
     audio.playFrom(0);
   }
   setPhase('playing');
@@ -1039,14 +929,9 @@ async function restartRun(): Promise<void> {
 function toMenu(): void {
   audio?.stop();
   audio?.setIsolation(null);
-  audio?.loadStems(null);
   game = null;
   pstate = null;
-  timeline = null;
-  currentSamples = null;
-  analysisSource = 'bands';
-  aiFallbackNote = null;
-  platformHud.setAnalysisSource('bands', null);
+  // a música continua na memória: trocar de modo não pode custar outra espera
   showMenu();
 }
 
@@ -1065,11 +950,20 @@ function onPlatformEnd(state: PlatformState): void {
   showPlatformResult(state);
 }
 
+// Trocar de janela solta as teclas: continuar rodando seria apanhar sem poder reagir
+function pauseIfPlaying(): void {
+  if (phase === 'playing') void pauseGame();
+}
+window.addEventListener('blur', pauseIfPlaying);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) pauseIfPlaying();
+});
+
 input.onPause = () => {
   if (phase === 'playing') void pauseGame();
   else if (phase === 'paused') void resumeGame();
 };
-// atalhos do laboratório: 1–5 escolhem a classe, 0 limpa a sala
+// atalhos do laboratório: 1–6 escolhem a classe, 0 limpa a sala
 window.addEventListener('keydown', (e) => {
   if (phase !== 'playing' || mode !== 'sandbox' || !pstate?.sandbox || e.repeat) return;
   if (e.code === 'Digit0' || e.code === 'Numpad0') {
@@ -1100,39 +994,6 @@ window.addEventListener('drop', (e) => {
   const files = Array.from(e.dataTransfer?.files ?? []);
   if (files.length > 0) void openFiles(files);
 });
-
-// ---------- HUD ----------
-function updateHud(g: GameState): void {
-  if (!timeline) return;
-  const p = g.player;
-  const hpPct = Math.max(0, (100 * p.hp) / p.maxHp);
-  hudHpFill.style.width = `${hpPct.toFixed(1)}%`;
-  hudHpFill.classList.toggle('low', hpPct < 30);
-  hudHpText.textContent = String(Math.ceil(p.hp));
-  hudScore.textContent = g.stats.score.toLocaleString('pt-BR');
-  if (g.combo >= 2) {
-    hudCombo.textContent = `COMBO ${g.combo}`;
-    hudCombo.classList.add('show');
-  } else {
-    hudCombo.classList.remove('show');
-  }
-  const frame = frameAt(timeline, g.time);
-  const section = sectionAt(timeline, g.time);
-  hudSection.textContent = SECTION_LABEL[section.label] ?? section.label.toUpperCase();
-  hudSection.dataset.label = section.label;
-  hudTime.textContent = `${fmtTime(g.time)} / ${fmtTime(g.timeline.duration)}`;
-  hudKills.textContent = `${g.stats.kills} ${g.stats.kills === 1 ? 'abate' : 'abates'}`;
-  for (const c of CHANNEL_IDS) {
-    const el = channelEls.get(c);
-    if (!el) continue;
-    el.fill.style.width = `${Math.round(frame.intensity[c] * 100)}%`;
-    const active = frame.active[c];
-    el.root.classList.toggle('is-active', active);
-    el.root.classList.toggle('is-onset', frame.onset[c] > 0.05);
-    const stateEl = el.root.querySelector('.ch-state') as HTMLElement | null;
-    if (stateEl) stateEl.textContent = active ? 'ATIVO' : '—';
-  }
-}
 
 function handleSfx(events: SimEvent[]): void {
   if (!audio) return;
@@ -1180,47 +1041,42 @@ function frame(now: number): void {
   const dt = Math.min(0.1, Math.max(0, (now - lastFrame) / 1000));
   lastFrame = now;
 
-  if (phase === 'playing' && mode === 'arena' && game && audio && timeline) {
-    const target = audio.time;
-    let steps = 0;
-    while (game.time + DT <= target + 1e-4 && game.status === 'playing' && steps < 8) {
-      const mw = renderer.screenToWorld(input.mouseClientX, input.mouseClientY);
-      const inp = input.sample(mw.x, mw.y);
-      stepGame(game, DT, inp);
-      steps++;
-      if (game.events.length > 0) {
-        renderer.handleEvents(game.events);
-        handleSfx(game.events);
-      }
-      if (game.status !== 'playing') {
-        onRunEnd(game);
-        break;
-      }
-    }
-  } else if (phase === 'playing' && isPlatformMode(mode) && pstate && audio && timeline) {
-    stepAcc += dt;
-    let steps = 0;
-    while (stepAcc >= DT && steps < 6 && pstate.status === 'playing') {
-      stepAcc -= DT;
-      const mw = platformRenderer.screenToWorld(input.mouseClientX, input.mouseClientY);
-      const inp = input.samplePlatform(mw.x, mw.y);
-      stepPlatform(pstate, DT, inp, audio.time);
-      steps++;
-      if (pstate.events.length > 0) {
-        platformRenderer.handleEvents(pstate.events, pstate);
-        handlePlatformSfx(pstate.events);
-      }
-      if (pstate.status !== 'playing') {
-        onPlatformEnd(pstate);
-        break;
+  if (phase === 'playing' && audio && timeline) {
+    // a música manda: o relógio diz quantos passos cabem até o que está sendo ouvido agora
+    const steps = clock.advance(audio.position, dt);
+    for (let i = 0; i < steps; i++) {
+      const at = clock.step();
+      if (mode === 'arena' && game) {
+        if (at.jumped) game.time = Math.max(game.time, at.time - DT);
+        const mw = renderer.screenToWorld(input.mouseClientX, input.mouseClientY);
+        stepGame(game, DT, input.sample(mw.x, mw.y));
+        if (game.events.length > 0) {
+          renderer.handleEvents(game.events);
+          handleSfx(game.events);
+        }
+        if (game.status !== 'playing') {
+          onRunEnd(game);
+          break;
+        }
+      } else if (pstate) {
+        if (at.jumped) resyncMusic(pstate);
+        const mw = platformRenderer.screenToWorld(input.mouseClientX, input.mouseClientY);
+        stepPlatform(pstate, DT, input.samplePlatform(mw.x, mw.y), at.time);
+        if (pstate.events.length > 0) {
+          platformRenderer.handleEvents(pstate.events, pstate);
+          handlePlatformSfx(pstate.events);
+        }
+        if (pstate.status !== 'playing') {
+          onPlatformEnd(pstate);
+          break;
+        }
       }
     }
-    if (stepAcc > 0.25) stepAcc = 0;
   }
 
   if (isPlatformMode(mode) && pstate) {
     const mw = platformRenderer.screenToWorld(input.mouseClientX, input.mouseClientY);
-    const mtime = audio ? audio.time : 0;
+    const mtime = clock.visualTime;
     // laboratório SEM stems (análise por bandas): no Drummer o áudio isolado abre no
     // transiente e fecha entre batidas. Com stems de IA toca a bateria separada de verdade.
     if (
@@ -1231,16 +1087,16 @@ function frame(now: number): void {
       phase === 'playing' &&
       pstate.sandboxClass === 'drummer'
     ) {
-      const fr = frameAt(pstate.timeline, mtime);
-      sandboxBeatEnv = Math.max(fr.onset.drummer, sandboxBeatEnv * 0.84);
-      audio.setIsolationGate(0.05 + Math.min(1.15, sandboxBeatEnv * 2.4));
+      audio.setIsolationGate(0.05 + Math.min(1.15, pulseAt(pstate.timeline, 'drummer', mtime) * 1.6));
     }
     platformRenderer.render(pstate, mw, dt, phase !== 'playing', mtime);
-    platformHud.update(pstate, mtime);
+    hud.updatePlatform(pstate, mtime);
   } else if (mode === 'arena' && game) {
     const mw = renderer.screenToWorld(input.mouseClientX, input.mouseClientY);
     renderer.render(game, mw, dt, phase !== 'playing');
-    updateHud(game);
+    hud.updateArena(game);
+  } else {
+    platformRenderer.renderIdle(dt);
   }
 }
 
@@ -1286,6 +1142,9 @@ if (import.meta.env.DEV) {
     },
     get timeline() {
       return timeline;
+    },
+    get clock() {
+      return clock;
     },
     get audio() {
       return audio;
