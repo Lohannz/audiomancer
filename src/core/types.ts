@@ -35,12 +35,27 @@ export interface Section {
   mix: Record<ChannelId, number>;
 }
 
+/** Grade rítmica estimada da faixa. */
+export interface Tempo {
+  bpm: number;
+  /** Instante (s) do primeiro tempo da grade. */
+  offset: number;
+  /** 0..1: quão periódica é a música. */
+  confidence: number;
+}
+
 export interface Timeline {
   /** Frames por segundo da análise */
   fps: number;
   duration: number;
   frames: Frame[];
   sections: Section[];
+  /**
+   * Batidas de cada canal com tempo exato (o frame só tem 16 ms de resolução).
+   * Ausente em timelines montadas à mão: aí as batidas saem dos onsets dos frames.
+   */
+  beats?: Record<ChannelId, { t: number; strength: number }[]>;
+  tempo?: Tempo | null;
 }
 
 export interface InputState {

@@ -362,35 +362,62 @@ export function downmixMono(left: Float32Array, right: Float32Array): Float32Arr
   return mono;
 }
 
-/** Resamples one channel; returns `mono` itself when the rates already match. */
+/** Raio do filtro (amostras de cada lado). */
+const SINC_HALF = 12;
+const SINC_TAPS = 2 * SINC_HALF + 1;
+
+/** Pesos do filtro seno-cardinal com janela de Hann para uma posição fracionária 0..1. */
+function sincTaps(frac: number, cutoff: number, out: Float64Array, at: number): void {
+  for (let k = 0; k < SINC_TAPS; k++) {
+    const x = k - SINC_HALF - frac;
+    const wx = x * cutoff;
+    const sinc = Math.abs(wx) < 1e-8 ? 1 : Math.sin(Math.PI * wx) / (Math.PI * wx);
+    out[at + k] = sinc * 0.5 * (1 + Math.cos((Math.PI * x) / (SINC_HALF + 1)));
+  }
+}
+
+function gcd(a: number, b: number): number {
+  return b === 0 ? a : gcd(b, a % b);
+}
+
+/**
+ * Reamostra um canal; devolve o próprio `mono` se as taxas já batem. Entre taxas inteiras a posição
+ * fracionária se repete (32 → 44,1 kHz: 441 filtros diferentes), então os pesos saem de uma
+ * tabela: calcular seno e cosseno por amostra levava ~10 s numa música de 3 min.
+ */
 export function resampleMono(mono: Float32Array, srcRate: number, dstRate: number): Float32Array {
   const n = mono.length;
   if (Math.abs(srcRate - dstRate) < 1) return mono;
+  const src = Math.round(srcRate);
+  const dst = Math.round(dstRate);
+  const g = gcd(src, dst);
+  const phases = dst / g; // filtros distintos
+  const step = src / g; // avanço na origem, em 1/phases de amostra
+  const cutoff = Math.min(1, dst / src);
+  const taps = new Float64Array(phases * SINC_TAPS);
+  for (let p = 0; p < phases; p++) sincTaps(p / phases, cutoff, taps, p * SINC_TAPS);
 
-  const ratio = srcRate / dstRate;
-  const outLen = Math.max(1, Math.round(n / ratio));
-  const out = new Float32Array(outLen);
-
-  // Windowed-sinc anti-aliasing filter (half-width 12 taps) when downsampling
-  const cutoff = Math.min(1.0, dstRate / srcRate);
-  const halfWidth = 12;
-  for (let i = 0; i < outLen; i++) {
-    const center = i * ratio;
-    const cInt = Math.floor(center);
+  const out = new Float32Array(Math.max(1, Math.round((n * dst) / src)));
+  let base = 0;
+  let phase = 0;
+  for (let i = 0; i < out.length; i++) {
+    const row = phase * SINC_TAPS;
+    const from = base - SINC_HALF;
+    const k0 = Math.max(0, -from);
+    const k1 = Math.min(SINC_TAPS, n - from);
     let sum = 0;
     let wSum = 0;
-    const jMin = Math.max(0, cInt - halfWidth);
-    const jMax = Math.min(n - 1, cInt + halfWidth);
-    for (let j = jMin; j <= jMax; j++) {
-      const x = j - center;
-      const wx = x * cutoff;
-      const sinc = Math.abs(wx) < 1e-8 ? 1.0 : Math.sin(Math.PI * wx) / (Math.PI * wx);
-      const hann = 0.5 * (1 + Math.cos((Math.PI * x) / (halfWidth + 1)));
-      const w = sinc * hann;
-      sum += mono[j] * w;
+    for (let k = k0; k < k1; k++) {
+      const w = taps[row + k]!;
+      sum += mono[from + k]! * w;
       wSum += w;
     }
     out[i] = wSum > 0 ? sum / wSum : 0;
+    phase += step;
+    while (phase >= phases) {
+      phase -= phases;
+      base++;
+    }
   }
   return out;
 }
@@ -402,40 +429,7 @@ export function resampleStereoSinc(
   srcRate: number,
   dstRate: number
 ): { left: Float32Array; right: Float32Array } {
-  if (Math.abs(srcRate - dstRate) < 1) return { left, right };
-  const n = left.length;
-  const ratio = srcRate / dstRate;
-  const outLen = Math.max(1, Math.round(n / ratio));
-  const outL = new Float32Array(outLen);
-  const outR = new Float32Array(outLen);
-
-  const cutoff = Math.min(1.0, dstRate / srcRate);
-  const halfWidth = 12;
-  for (let i = 0; i < outLen; i++) {
-    const center = i * ratio;
-    const cInt = Math.floor(center);
-    let sumL = 0;
-    let sumR = 0;
-    let wSum = 0;
-    const jMin = Math.max(0, cInt - halfWidth);
-    const jMax = Math.min(n - 1, cInt + halfWidth);
-    for (let j = jMin; j <= jMax; j++) {
-      const x = j - center;
-      const wx = x * cutoff;
-      const sinc = Math.abs(wx) < 1e-8 ? 1.0 : Math.sin(Math.PI * wx) / (Math.PI * wx);
-      const hann = 0.5 * (1 + Math.cos((Math.PI * x) / (halfWidth + 1)));
-      const w = sinc * hann;
-      sumL += left[j] * w;
-      sumR += right[j] * w;
-      wSum += w;
-    }
-    if (wSum > 0) {
-      const inv = 1 / wSum;
-      outL[i] = sumL * inv;
-      outR[i] = sumR * inv;
-    }
-  }
-  return { left: outL, right: outR };
+  return { left: resampleMono(left, srcRate, dstRate), right: resampleMono(right, srcRate, dstRate) };
 }
 
 /** @deprecated Kept as alias for backwards compatibility; delegates to anti-aliased `resampleStereoSinc`. */

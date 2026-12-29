@@ -1,4 +1,6 @@
 import { hannWindow, magnitudeSpectrum } from './fft';
+import { EnergyIndex, detectOnsets, phrasesOf, type Beat } from './onsets';
+import { estimateTempo } from './tempo';
 import { CHANNEL_IDS, type ChannelId, type Frame, type Section, type Timeline } from './types';
 
 /** Taxa de análise/padrão do jogo. Decode e faixa demo são gerados nesta taxa. */
@@ -14,9 +16,10 @@ export const BANDS: Record<'basser' | 'guiter' | 'synth' | 'vox', readonly [numb
   vox: [2500, 9000],
 };
 
-export const ACTIVE_ON = 0.26;
-export const ACTIVE_OFF = 0.14;
-const ONSET_MIN = 0.3;
+/** Abaixo desta intensidade a banda já não "soa" (fecha a frase do canal). */
+const SOUNDING_MIN = 0.14;
+/** Corpo mínimo ~100 ms depois do ataque para ser nota da faixa, e não respingo de percussão. */
+const NOTE_BODY_MIN = 0.25;
 
 function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
@@ -62,7 +65,6 @@ export function analyzeAudio(samples: Float32Array, sampleRate: number, duration
   const re = new Float64Array(FFT_SIZE);
   const im = new Float64Array(FFT_SIZE);
   const mag = new Float64Array(half + 1);
-  const prevMag = new Float64Array(half + 1);
 
   const bandNames = ['basser', 'guiter', 'synth', 'vox'] as const;
   const bandBins = bandNames.map((name) => {
@@ -76,21 +78,20 @@ export function analyzeAudio(samples: Float32Array, sampleRate: number, duration
 
   const rawRms = new Float64Array(frameCount);
   const rawCentroid = new Float64Array(frameCount);
-  const rawFlux = new Float64Array(frameCount);
   const rawAmp: Record<string, Float64Array> = {};
-  const rawBandFlux: Record<string, Float64Array> = {};
   for (const name of bandNames) {
     rawAmp[name] = new Float64Array(frameCount);
-    rawBandFlux[name] = new Float64Array(frameCount);
   }
 
   for (let i = 0; i < frameCount; i++) {
-    const start = i * HOP;
+    // janela centrada no frame: começar em i*HOP adiantava tudo em ~32 ms
+    const start = i * HOP - half;
     // RMS sem janela (energia real), janela avança HOP
     let sumSq = 0;
     let count = 0;
     for (let j = 0; j < FFT_SIZE; j++) {
       const idx = start + j;
+      if (idx < 0) continue;
       if (idx >= samples.length) break;
       const s = samples[idx]!;
       sumSq += s * s;
@@ -102,28 +103,21 @@ export function analyzeAudio(samples: Float32Array, sampleRate: number, duration
 
     let centroidNum = 0;
     let centroidDen = 0;
-    let fluxAll = 0;
     for (let k = 1; k <= half; k++) {
       const m = mag[k]!;
       const f = k * binHz;
       centroidNum += f * m;
       centroidDen += m;
-      fluxAll += Math.max(0, m - prevMag[k]!);
     }
     rawCentroid[i] = Math.min(1, Math.max(0, centroidDen > 1e-9 ? centroidNum / centroidDen / (sr / 2) : 0));
-    rawFlux[i] = fluxAll;
     for (const band of bandBins) {
       let amp = 0;
-      let flux = 0;
       for (let k = band.lo; k <= band.hi; k++) {
         const m = mag[k]!;
         amp += m * m;
-        flux += Math.max(0, m - prevMag[k]!);
       }
       rawAmp[band.name]![i] = Math.sqrt(amp);
-      rawBandFlux[band.name]![i] = flux;
     }
-    prevMag.set(mag);
   }
 
   // Energia geral: RMS normalizado + suavização (~0.35 s)
@@ -131,43 +125,52 @@ export function analyzeAudio(samples: Float32Array, sampleRate: number, duration
   // Brilho: centroide levemente suavizado
   const centroid = smoothCentered(normalize(rawCentroid, 0.98), 2);
 
-  // Canais: intensidade com ataque/decay + histerese de ativo + onsets com gate de pico
-  const intensity: Record<ChannelId, Float64Array> = {} as Record<ChannelId, Float64Array>;
-  const onset: Record<ChannelId, Float64Array> = {} as Record<ChannelId, Float64Array>;
-  const active: Record<ChannelId, boolean[]> = {} as Record<ChannelId, boolean[]>;
-
-  for (const band of bandBins) {
-    const amp = normalize(rawAmp[band.name]!, 0.95);
+  // Canais sem IA: cada "instrumento" é uma faixa de frequência da mistura. As batidas usam o
+  // mesmo detector dos stems (onsets.ts), restrito à faixa; o Piano não tem faixa própria.
+  const intensity = {} as Record<ChannelId, Float64Array>;
+  const beats: Record<ChannelId, Beat[]> = { drummer: [], basser: [], guiter: [], synth: [], vox: [], piano: [] };
+  const active = {} as Record<ChannelId, Uint8Array>;
+  const onset = {} as Record<ChannelId, Float64Array>;
+  const energyIndex = new EnergyIndex(samples, sr);
+  for (const c of CHANNEL_IDS) {
     const inten = new Float64Array(frameCount);
-    let prev = 0;
-    for (let i = 0; i < frameCount; i++) {
-      prev = Math.max(amp[i]!, prev * 0.6);
-      inten[i] = prev;
+    intensity[c] = inten;
+    active[c] = new Uint8Array(frameCount);
+    onset[c] = new Float64Array(frameCount);
+    if (c === 'piano') continue;
+    // na mistura, bateria = ataque de banda LARGA: acima dos graves e com limiar alto,
+    // para nota de baixo não contar
+    const range = c === 'drummer' ? { fMin: 140, threshold: 0.55, gate: 0.05 } : { fMin: BANDS[c][0], fMax: BANDS[c][1] };
+    beats[c] = detectOnsets(samples, sr, c, energyIndex, range).map(({ t, strength }) => ({ t, strength }));
+    if (c === 'drummer') {
+      // bateria não tem faixa: a intensidade é o rastro das próprias batidas
+      for (const b of beats[c]) {
+        const i = Math.min(frameCount - 1, Math.round(b.t * fps));
+        inten[i] = Math.max(inten[i]!, b.strength);
+      }
+      for (let i = 1; i < frameCount; i++) inten[i] = Math.max(inten[i]!, inten[i - 1]! * 0.86);
+    } else {
+      const amp = normalize(rawAmp[c]!, 0.95);
+      let prev = 0;
+      for (let i = 0; i < frameCount; i++) {
+        prev = Math.max(amp[i]!, prev * 0.6);
+        inten[i] = prev;
+      }
+      // na mistura não há como saber de quem é o ataque: percussão espirra em todas as faixas, mas
+      // morre em ~100 ms. Só vale se a faixa continuar soando depois disso
+      const settle = Math.round(0.096 * fps);
+      beats[c] = beats[c].filter((b) => inten[Math.min(frameCount - 1, Math.round(b.t * fps) + settle)]! > NOTE_BODY_MIN);
     }
-    intensity[band.name] = inten;
-
-    const flux = normalize(rawBandFlux[band.name]!, 0.97);
-    onset[band.name] = gateOnsets(flux);
-    active[band.name] = hysteresis(inten, ACTIVE_ON, ACTIVE_OFF);
+    for (const b of beats[c]) {
+      const i = Math.min(frameCount - 1, Math.round(b.t * fps));
+      onset[c][i] = Math.max(onset[c][i]!, b.strength);
+    }
+    const sounding = (t: number): boolean => inten[Math.min(frameCount - 1, Math.round(t * fps))]! > SOUNDING_MIN;
+    for (const [t0, t1] of phrasesOf(beats[c], sounding, dur)) {
+      const end = Math.min(frameCount - 1, Math.round(t1 * fps));
+      for (let i = Math.round(t0 * fps); i <= end; i++) active[c][i] = 1;
+    }
   }
-
-  // Drummer: transientes de banda larga (fluxo total), decay mais longo (dash)
-  const drumFlux = normalize(rawFlux, 0.97);
-  const drumInten = new Float64Array(frameCount);
-  let prevDrum = 0;
-  for (let i = 0; i < frameCount; i++) {
-    prevDrum = Math.max(drumFlux[i]!, prevDrum * 0.78);
-    drumInten[i] = prevDrum;
-  }
-  intensity.drummer = drumInten;
-  onset.drummer = gateOnsets(drumFlux);
-  active.drummer = hysteresis(drumInten, 0.22, 0.11);
-
-  // Piano não tem banda fixa: só aparece quando a IA (Demucs) separa o stem.
-  // Sem IA, o canal fica zerado (e a classe não nasce nem tem ataques).
-  intensity.piano = new Float64Array(frameCount);
-  onset.piano = new Float64Array(frameCount);
-  active.piano = new Array<boolean>(frameCount).fill(false);
 
   const frames: Frame[] = new Array(frameCount);
   for (let i = 0; i < frameCount; i++) {
@@ -177,7 +180,7 @@ export function analyzeAudio(samples: Float32Array, sampleRate: number, duration
     for (const c of CHANNEL_IDS) {
       inf[c] = round3(intensity[c]![i]!);
       onf[c] = round3(onset[c]![i]!);
-      act[c] = active[c]![i]!;
+      act[c] = active[c]![i] === 1;
     }
     frames[i] = {
       energy: round3(energy[i]!),
@@ -188,35 +191,56 @@ export function analyzeAudio(samples: Float32Array, sampleRate: number, duration
     };
   }
 
-  const sections = detectSections(frames, dur, fps);
-  return { fps, duration: dur, frames, sections };
-}
-
-function gateOnsets(flux: Float64Array): Float64Array {
-  const out = new Float64Array(flux.length);
-  for (let i = 1; i < flux.length - 1; i++) {
-    const v = flux[i]!;
-    if (v >= ONSET_MIN && v >= flux[i - 1]! && v > flux[i + 1]!) out[i] = v;
-  }
-  return out;
-}
-
-export function hysteresis(values: Float64Array, on: number, off: number): boolean[] {
-  const out: boolean[] = new Array(values.length);
-  let state = false;
-  for (let i = 0; i < values.length; i++) {
-    const v = values[i]!;
-    state = state ? v > off : v > on;
-    out[i] = state;
-  }
-  return out;
+  const sections = detectSections(frames, dur, fps, beats);
+  return { fps, duration: dur, frames, sections, beats, tempo: estimateTempo(beats, dur) };
 }
 
 export function round3(v: number): number {
   return Math.round(v * 1000) / 1000;
 }
 
-export function detectSections(frames: Frame[], duration: number, fps: number): Section[] {
+/**
+ * A novidade é medida em blocos de 1 s, então a fronteira sai arredondada ao segundo. Aqui ela
+ * vai para a batida (de qualquer canal) onde o "antes" e o "depois" mais diferem: a sala ou a
+ * fase troca junto com a música.
+ */
+function snapBoundary(frames: Frame[], fps: number, approx: number, beats: readonly number[]): number {
+  const span = Math.round(1.2 * fps);
+  const contrast = (t: number): number => {
+    const i = Math.round(t * fps);
+    let dist = 0;
+    for (let d = -1; d < CHANNEL_IDS.length; d++) {
+      let a = 0;
+      let b = 0;
+      for (let j = 1; j <= span; j++) {
+        const before = frames[Math.max(0, i - j)]!;
+        const after = frames[Math.min(frames.length - 1, i + j)]!;
+        a += d < 0 ? before.energy : before.intensity[CHANNEL_IDS[d]!] * 0.7;
+        b += d < 0 ? after.energy : after.intensity[CHANNEL_IDS[d]!] * 0.7;
+      }
+      dist += ((a - b) / span) ** 2;
+    }
+    return dist;
+  };
+  let best = approx;
+  let bestDist = contrast(approx);
+  for (const t of beats) {
+    if (Math.abs(t - approx) > 1) continue;
+    const dist = contrast(t);
+    if (dist > bestDist) {
+      bestDist = dist;
+      best = t;
+    }
+  }
+  return best;
+}
+
+export function detectSections(
+  frames: Frame[],
+  duration: number,
+  fps: number,
+  beats?: Record<ChannelId, readonly Beat[]>,
+): Section[] {
   const blockDur = 1;
   const blockCount = Math.max(1, Math.floor(duration / blockDur));
   const dims = 1 + CHANNEL_IDS.length;
@@ -241,7 +265,8 @@ export function detectSections(frames: Frame[], duration: number, fps: number): 
   const win = 4;
   const minSection = 5;
   const endMargin = 4;
-  const maxBoundaries = 7;
+  // música longa tem mais partes; o teto evita dezenas de salas
+  const maxBoundaries = Math.min(10, Math.max(7, Math.round(duration / 30)));
   const novelty = new Array<number>(blockCount).fill(0);
   for (let b = win; b <= blockCount - win; b++) {
     let dist = 0;
@@ -280,7 +305,8 @@ export function detectSections(frames: Frame[], duration: number, fps: number): 
     if (chosen.every((c) => Math.abs(c - cand.b) >= minSection)) chosen.push(cand.b);
   }
   chosen.sort((a, b) => a - b);
-  const bounds = [0, ...chosen.map((b) => b * blockDur), duration];
+  const beatTimes = beats ? CHANNEL_IDS.flatMap((c) => beats[c].map((b) => b.t)) : [];
+  const bounds = [0, ...chosen.map((b) => snapBoundary(frames, fps, b * blockDur, beatTimes)), duration];
 
   // Energias médias primeiro, para rotular por comparação com o auge da música
   const summaries: { start: number; end: number; energy: number; mix: Record<ChannelId, number> }[] = [];

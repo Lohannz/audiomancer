@@ -1293,6 +1293,26 @@ h1 span {
   border-color: #ff8093;
 }
 
+.lib-redo {
+  flex: 0 0 auto;
+  min-width: 34px;
+  padding: 0 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(10, 16, 30, 0.78);
+  color: var(--muted);
+  font-family: var(--font);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lib-redo:hover {
+  color: var(--mint);
+  border-color: var(--mint);
+}
+
 .sig-src {
   padding: 1px 6px;
   border-radius: 999px;

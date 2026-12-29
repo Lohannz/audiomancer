@@ -13,14 +13,22 @@ export const DEMUCS_SAMPLE_RATE = 44100;
 
 export type DemucsStage = 'download' | 'compile' | 'separate';
 
-/** Modelo ONNX (fp32, 6 stems) espelhado no Hugging Face — gratuito e aberto (Demucs MIT). */
+/** Modelo ONNX (fp32, 6 stems) espelhado no Hugging Face - gratuito e aberto (Demucs MIT). */
 export const DEMUCS_MODEL_URL =
   'https://huggingface.co/ichinaski/chordwave-models/resolve/08e4581e505a4654eb2636255f649117924ad262/onnx/htdemucs_6s_fp32.onnx';
 export const DEMUCS_MODEL_BYTES = 116_221_488;
 
+/**
+ * Onde o modelo roda. A CPU (WASM) é bem mais lenta e só é usada quando o
+ * jogador pede explicitamente (botão IA na biblioteca); nunca há troca
+ * automática de WebGPU para CPU.
+ */
+export type DemucsBackend = 'webgpu' | 'wasm';
+
 export interface DemucsSeparateMsg {
   type: 'separate';
-  /** Áudio estéreo original a 44,1 kHz (buffers transferidos para o worker). */
+  backend: DemucsBackend;
+  /** Áudio estéreo original a 44,1 kHz; buffers podem ser transferidos para o worker. */
   left: Float32Array;
   right: Float32Array;
 }
@@ -29,5 +37,14 @@ export type DemucsInMsg = DemucsSeparateMsg;
 
 export type DemucsOutMsg =
   | { type: 'progress'; stage: DemucsStage; value: number; detail: string }
-  | { type: 'done'; stems: DemucsStems; sampleRate: number; elapsedMs: number }
+  | {
+      type: 'done';
+      stems: DemucsStems;
+      sampleRate: number;
+      elapsedMs: number;
+      /** Resíduo da soma dos stems em relação à música (dB; métrica de diagnóstico). */
+      residualDb: number;
+      /** Avisos não fatais de qualidade (resíduo alto, saturação). */
+      warnings: string[];
+    }
   | { type: 'error'; message: string };

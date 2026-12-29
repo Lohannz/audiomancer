@@ -95,8 +95,10 @@ describe('timelineFromStems — uma classe por stem (Demucs 6 stems)', () => {
     // Basser (baixo) só nos 0–1 s
     expect(activeFraction(tl, 0.15, 0.9, 'basser')).toBeGreaterThan(0.8);
     expect(activeFraction(tl, 2.0, 3.8, 'basser')).toBeLessThan(0.1);
-    // Guiter (guitarra) a música toda
-    expect(activeFraction(tl, 0.2, 3.8, 'guiter')).toBeGreaterThan(0.85);
+    // Guiter: UMA nota longa de 4 s. O canal acende no ataque e apaga quando a nota deixa de ser
+    // acontecimento (PHRASE.sustain), em vez de ficar aceso para sempre
+    expect(activeFraction(tl, 0.2, 2.4, 'guiter')).toBeGreaterThan(0.95);
+    expect(activeFraction(tl, 3.0, 3.8, 'guiter')).toBeLessThan(0.1);
     // Piano só em 0.5–1.5 s e NÃO contamina o Synth
     expect(activeFraction(tl, 0.7, 1.4, 'piano')).toBeGreaterThan(0.8);
     expect(activeFraction(tl, 2.0, 3.8, 'piano')).toBeLessThan(0.1);
@@ -107,17 +109,11 @@ describe('timelineFromStems — uma classe por stem (Demucs 6 stems)', () => {
     // Vocal só em 3–4 s
     expect(activeFraction(tl, 3.2, 3.9, 'vox')).toBeGreaterThan(0.8);
     expect(activeFraction(tl, 0.2, 2.5, 'vox')).toBeLessThan(0.1);
-    // Drummer: ataques perto das 4 batidas e nada entre elas
-    expect(activeFraction(tl, 0.2, 3.8, 'drummer')).toBeGreaterThan(0.1);
-    expect(activeFraction(tl, 0.55, 1.05, 'drummer')).toBeLessThan(0.1);
-    expect(activeFraction(tl, 1.55, 2.05, 'drummer')).toBeLessThan(0.1);
-    const beatTimes: number[] = [];
-    for (let i = 0; i < tl.frames.length; i++) {
-      if (tl.frames[i]!.onset.drummer > 0.24) beatTimes.push(i / tl.fps);
-    }
-    for (const t of [0.25, 1.25, 2.25, 3.25]) {
-      expect(beatTimes.some((b) => Math.abs(b - t) < 0.06)).toBe(true);
-    }
+    // Drummer: um groove de 1 batida/s é uma frase só (não pisca entre as batidas)
+    expect(activeFraction(tl, 0.3, 3.2, 'drummer')).toBeGreaterThan(0.95);
+    const beatTimes = tl.beats!.drummer.map((b) => b.t);
+    expect(beatTimes).toHaveLength(4);
+    [0.25, 1.25, 2.25, 3.25].forEach((t, i) => expect(Math.abs(beatTimes[i]! - t)).toBeLessThan(0.012));
     // seções e mix recomputados
     expect(tl.sections.length).toBeGreaterThanOrEqual(1);
     const sumMix = CHANNEL_IDS.reduce((acc, c) => acc + tl.sections[0]!.mix[c], 0);
@@ -137,7 +133,7 @@ describe('timelineFromStems — uma classe por stem (Demucs 6 stems)', () => {
     const tl = timelineFromStems(baseTimeline(), full, stems, SR, SR);
     expect(activeFraction(tl, 0.1, 3.9, 'guiter')).toBe(0);
     expect(activeFraction(tl, 0.1, 3.9, 'piano')).toBe(0);
-    expect(activeFraction(tl, 0.1, 3.9, 'basser')).toBeGreaterThan(0.9);
+    expect(activeFraction(tl, 0.1, 2.4, 'basser')).toBeGreaterThan(0.9);
     const sig = signatureOf(tl);
     expect(sig.vocal).toBe(false);
     expect(sig.cls).toBe('basser');

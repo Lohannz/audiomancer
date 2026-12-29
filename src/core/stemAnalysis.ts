@@ -1,11 +1,6 @@
-import {
-  ACTIVE_OFF,
-  ACTIVE_ON,
-  ANALYSIS_SAMPLE_RATE,
-  detectSections,
-  hysteresis,
-  round3,
-} from './analysis';
+import { ANALYSIS_SAMPLE_RATE, detectSections, round3 } from './analysis';
+import { EnergyIndex, detectOnsets, percentileOf, phrasesOf, type Beat, type RawOnset } from './onsets';
+import { estimateTempo } from './tempo';
 import { CHANNEL_IDS, type ChannelId, type Frame, type Timeline } from './types';
 
 export type StemKey = 'drums' | 'bass' | 'other' | 'vocals' | 'guitar' | 'piano';
@@ -29,13 +24,12 @@ export const CHANNEL_STEMS: Record<ChannelId, readonly StemKey[]> = {
   piano: ['piano'],
 };
 
-/** Stem "mudo": presença relativa abaixo disso é ruído de separação, não instrumento. */
+/** Stem "mudo": presença relativa à música abaixo disso é ruído de separação, não instrumento. */
 const STEM_SILENT_REL = 0.018;
 
 /**
  * Piso da escala de cada classe (relativo ao pico RMS da música). Sem esse piso,
- * qualquer vazamento mínimo de um stem seria esticado até 1 e a classe "fantasma"
- * se moveria — é o que fazia a guitarra reagir só ao baixo.
+ * qualquer vazamento mínimo de um stem seria esticado até 1 e viraria uma classe "fantasma".
  */
 const STEM_MIN_REL: Record<ChannelId, number> = {
   drummer: 0.055,
@@ -46,43 +40,54 @@ const STEM_MIN_REL: Record<ChannelId, number> = {
   piano: 0.04,
 };
 
-/** Subida mínima da envoltória (1 frame) para contar como ataque do instrumento. */
-const STEM_ONSET_MIN = 0.26;
-
-function percentile(values: Float64Array, p: number): number {
-  if (values.length === 0) return 0;
-  const sorted = Float64Array.from(values).sort();
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)));
-  return sorted[idx]!;
-}
-
 /**
- * RMS por frame: bloco `hop` (pode ser fracionário, ex.: 44100/62.5 = 705,6)
- * alinhado em tempo com a grade de frames da timeline.
+ * Vazamento: um ataque que coincide com o de outro stem MUITO mais alto é o eco desse
+ * outro no separador. ~20 dB de diferença; instrumentos de verdade tocando juntos numa
+ * mixagem raramente se afastam tanto.
  */
-function blockRms(samples: Float32Array, hop: number, nFrames: number, out: Float64Array): void {
-  const len = samples.length;
-  for (let f = 0; f < nFrames; f++) {
-    const start = Math.round(f * hop);
-    const end = Math.min(len, Math.round((f + 1) * hop));
-    const count = end - start;
-    if (count <= 0) {
-      out[f] = 0;
-      continue;
-    }
-    let sum = 0;
-    for (let i = start; i < end; i++) {
-      const v = samples[i]!;
-      sum += v * v;
-    }
-    out[f] = Math.sqrt(sum / count);
+const LEAK_RATIO = 0.1;
+const LEAK_WINDOW = 0.045;
+/** Se sobrou menos que isso depois de tirar os ecos, o stem inteiro era vazamento. */
+const MIN_BEATS = 3;
+
+/** Abaixo desta fração do volume típico do próprio canal a nota já não "soa". */
+const SOUNDING_REL = 0.16;
+/** Canal enterrado na mixagem (média de 2 s): não é ele que o ouvinte está seguindo. */
+const BURIED_REL = 0.05;
+
+function nearestIndex(list: readonly Beat[], t: number): number {
+  let lo = 0;
+  let hi = list.length - 1;
+  while (lo < hi) {
+    const m = (lo + hi) >> 1;
+    if (list[m]!.t < t) lo = m + 1;
+    else hi = m;
   }
+  if (lo > 0 && Math.abs(list[lo - 1]!.t - t) < Math.abs((list[lo]?.t ?? Infinity) - t)) return lo - 1;
+  return lo;
+}
+
+/** Tira de cada canal os ataques que são só o eco de um stem bem mais alto. */
+function dropLeaks(raw: Record<ChannelId, RawOnset[]>): Record<ChannelId, RawOnset[]> {
+  const out = {} as Record<ChannelId, RawOnset[]>;
+  for (const c of CHANNEL_IDS) {
+    const own = raw[c].filter((o) => {
+      for (const d of CHANNEL_IDS) {
+        if (d === c || raw[d].length === 0) continue;
+        const near = raw[d][nearestIndex(raw[d], o.t)]!;
+        if (Math.abs(near.t - o.t) <= LEAK_WINDOW && o.rise < near.rise * LEAK_RATIO) return false;
+      }
+      return true;
+    });
+    out[c] = own.length < MIN_BEATS && own.length < raw[c].length ? [] : own;
+  }
+  return out;
 }
 
 /**
- * Monta a Timeline a partir dos stems separados por IA. Cada classe lê apenas o
- * stem do seu instrumento (com piso absoluto para stems mudos não virarem
- * fantasmas); energia/centroide e o resto do relógio continuam vindo da faixa.
+ * Monta a Timeline a partir dos stems separados por IA. Cada classe lê apenas o stem do
+ * seu instrumento: batidas por fluxo espectral (onsets.ts), intensidade pela envoltória e
+ * "ativo" por frases. Energia e brilho gerais continuam vindo da faixa inteira.
  */
 export function timelineFromStems(
   base: Timeline,
@@ -93,77 +98,70 @@ export function timelineFromStems(
 ): Timeline {
   const fps = base.fps;
   const n = base.frames.length;
-  const fullHop = fullRate / fps;
-  const stemHop = stemRate / fps;
-
+  const full = new EnergyIndex(fullSamples, fullRate);
   const fullRms = new Float64Array(n);
-  blockRms(fullSamples, fullHop, n, fullRms);
-  const ref = Math.max(percentile(fullRms, 0.95), 1e-6);
+  for (let i = 0; i < n; i++) fullRms[i] = full.rms(i / fps - 0.024, i / fps + 0.024);
+  const ref = Math.max(percentileOf(fullRms, 0.95), 1e-6);
 
-  const rmsCache = new Map<StemKey, Float64Array | null>();
-  const stemRms = (key: StemKey): Float64Array | null => {
-    if (rmsCache.has(key)) return rmsCache.get(key) ?? null;
-    const src = stems[key];
-    let out: Float64Array | null = null;
-    if (src && src.length > 0) {
-      out = new Float64Array(n);
-      blockRms(src, stemHop, n, out);
-    }
-    rmsCache.set(key, out);
-    return out;
-  };
+  const raw = {} as Record<ChannelId, RawOnset[]>;
+  const level = {} as Record<ChannelId, Float64Array | null>;
+  const index = {} as Record<ChannelId, EnergyIndex>;
+  for (const c of CHANNEL_IDS) {
+    raw[c] = [];
+    level[c] = null;
+    const x = stems[CHANNEL_STEMS[c][0]!];
+    if (!x || x.length === 0) continue;
+    const e = new EnergyIndex(x, stemRate);
+    // janela centrada de 48 ms: maior que o ciclo do grave, então o volume não treme com a onda
+    const rel = new Float64Array(n);
+    for (let i = 0; i < n; i++) rel[i] = e.rms(i / fps - 0.024, i / fps + 0.024) / ref;
+    if (percentileOf(rel, 0.97) < STEM_SILENT_REL) continue;
+    index[c] = e;
+    level[c] = rel;
+    raw[c] = detectOnsets(x, stemRate, c, e);
+  }
+  const own = dropLeaks(raw);
 
+  const beats = {} as Record<ChannelId, Beat[]>;
   const intensity = {} as Record<ChannelId, Float64Array>;
   const onset = {} as Record<ChannelId, Float64Array>;
-  const active = {} as Record<ChannelId, boolean[]>;
-
+  const active = {} as Record<ChannelId, Uint8Array>;
   for (const c of CHANNEL_IDS) {
-    const rms = new Float64Array(n);
-    let found = false;
-    for (const key of CHANNEL_STEMS[c]) {
-      const r = stemRms(key);
-      if (!r) continue;
-      found = true;
-      for (let i = 0; i < n; i++) rms[i]! += r[i]! * r[i]!;
-    }
-    for (let i = 0; i < n; i++) rms[i] = Math.sqrt(rms[i]!);
-
-    const rel = new Float64Array(n);
-    for (let i = 0; i < n; i++) rel[i] = rms[i]! / ref;
-    const p95 = percentile(rel, 0.95);
-
     const inten = new Float64Array(n);
     const on = new Float64Array(n);
-    const act = new Array<boolean>(n).fill(false);
-    if (!found || p95 < STEM_SILENT_REL) {
-      intensity[c] = inten;
-      onset[c] = on;
-      active[c] = act;
-      continue;
-    }
-
-    const k = Math.max(STEM_MIN_REL[c], 0.9 * p95);
-    const norm = new Float64Array(n);
-    for (let i = 0; i < n; i++) norm[i] = Math.min(1, Math.max(0, rel[i]! / k));
-
-    // intensidade: ataque instantâneo + decay (igual aos canais da análise por bandas)
-    let prev = 0;
-    for (let i = 0; i < n; i++) {
-      prev = Math.max(norm[i]!, prev * 0.6);
-      inten[i] = prev;
-    }
-
-    // ataques: subida da envoltória normalizada em 1 frame, com gate de pico
-    const rise = new Float64Array(n);
-    for (let i = 1; i < n; i++) rise[i] = Math.max(0, norm[i]! - norm[i - 1]!);
-    for (let i = 1; i < n - 1; i++) {
-      const v = rise[i]!;
-      if (v >= STEM_ONSET_MIN && v >= rise[i - 1]! && v > rise[i + 1]!) on[i] = round3(Math.min(1, v * 1.25));
-    }
-
+    const act = new Uint8Array(n);
     intensity[c] = inten;
     onset[c] = on;
-    active[c] = hysteresis(inten, ACTIVE_ON, ACTIVE_OFF);
+    active[c] = act;
+    beats[c] = [];
+    const rel = level[c];
+    if (!rel || own[c].length === 0) continue;
+
+    const e = index[c];
+    const scale = Math.max(STEM_MIN_REL[c], percentileOf(rel, 0.97));
+    // nota enterrada na mixagem naquele trecho não é evento audível
+    const heard = own[c].filter((o) => {
+      const mix = full.rms(o.t - 1, o.t + 1);
+      return e.rms(o.t - 1, o.t + 1) > mix * BURIED_REL && o.level > ref * STEM_SILENT_REL;
+    });
+    beats[c] = heard.map((o) => ({ t: Math.round(o.t * 1e4) / 1e4, strength: o.strength }));
+
+    let prev = 0;
+    for (let i = 0; i < n; i++) {
+      // curva suave (^0.8): notas médias continuam visíveis sem achatar os acentos
+      const v = Math.pow(Math.min(1, rel[i]! / scale), 0.8);
+      prev = Math.max(v, prev * 0.8);
+      inten[i] = prev;
+    }
+    for (const b of beats[c]) {
+      const i = Math.min(n - 1, Math.round(b.t * fps));
+      on[i] = Math.max(on[i]!, b.strength);
+    }
+    const sounding = (t: number): boolean => (rel[Math.min(n - 1, Math.round(t * fps))] ?? 0) > scale * SOUNDING_REL;
+    for (const [a, b] of phrasesOf(beats[c], sounding, base.duration)) {
+      const end = Math.min(n - 1, Math.round(b * fps));
+      for (let i = Math.round(a * fps); i <= end; i++) act[i] = 1;
+    }
   }
 
   const frames: Frame[] = new Array(n);
@@ -173,12 +171,20 @@ export function timelineFromStems(
     const onf = {} as Record<ChannelId, number>;
     const act = {} as Record<ChannelId, boolean>;
     for (const c of CHANNEL_IDS) {
-      inf[c] = round3(intensity[c]![i]!);
-      onf[c] = round3(onset[c]![i]!);
-      act[c] = active[c]![i]!;
+      inf[c] = round3(intensity[c][i]!);
+      onf[c] = round3(onset[c][i]!);
+      act[c] = active[c][i] === 1;
     }
     frames[i] = { energy: b.energy, centroid: b.centroid, intensity: inf, onset: onf, active: act };
   }
 
-  return { fps, duration: base.duration, frames, sections: detectSections(frames, base.duration, fps) };
+  const tempo = estimateTempo(beats, base.duration);
+  return {
+    fps,
+    duration: base.duration,
+    frames,
+    sections: detectSections(frames, base.duration, fps, beats),
+    beats,
+    tempo,
+  };
 }

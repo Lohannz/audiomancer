@@ -1,4 +1,4 @@
-import { ANALYSIS_SAMPLE_RATE, analyzeAudio, frameAt, sectionAt, signatureOf } from '../core/analysis';
+import { ANALYSIS_SAMPLE_RATE, frameAt, sectionAt, signatureOf } from '../core/analysis';
 import { createDemoTrack } from '../core/demo-track';
 import { ENEMIES, ENEMY_ORDER } from '../core/enemies';
 import { ABILITIES, ABILITY_ORDER, RELIC_ORDER } from '../core/platformWorld';
@@ -13,9 +13,17 @@ import {
 } from '../core/platformSim';
 import { createGame, stepGame, type GameState, type SimEvent } from '../core/sim';
 import { MOVESET } from '../core/movesetConfig';
-import { STEM_SAMPLE_RATE, timelineFromStems, type StemMap } from '../core/stemAnalysis';
+import { STEM_SAMPLE_RATE, type StemMap } from '../core/stemAnalysis';
 import { CHANNEL_IDS, type ChannelId, type Timeline } from '../core/types';
-import { separateStems, supportsWebGpu, type SeparationProgress, type SeparationResult } from '../ml/demucsClient';
+import {
+  detectWebGpu,
+  separateStems,
+  type SeparationProgress,
+  type SeparationResult,
+} from '../ml/demucsClient';
+import type { DemucsBackend } from '../ml/demucsTypes';
+import { resampleMono } from '../ml/fft';
+import { analyze } from './analysisClient';
 import { AudioEngine, decodeAudioFile, type DecodedStereo } from './audio';
 import {
   deleteTrackFromLibrary,
@@ -418,6 +426,9 @@ async function renderLibrary(): Promise<void> {
           m.hasStems ? '<em class="lib-badge">IA · 6 stems salvos</em>' : 'análise por bandas (sem stems de IA)'
         }</span></span>
       </button>
+      <button class="lib-redo" data-redo="${escapeHtml(m.id)}" title="${
+        m.hasStems ? 'Separar os instrumentos de novo' : 'Separar os instrumentos com IA'
+      }" aria-label="Separar ${escapeHtml(m.name)} com IA">${m.hasStems ? '↻' : 'IA'}</button>
       <button class="lib-del" data-del="${escapeHtml(m.id)}" title="Remover da biblioteca" aria-label="Remover ${escapeHtml(
         m.name,
       )}">×</button>
@@ -427,6 +438,9 @@ async function renderLibrary(): Promise<void> {
   for (const btn of wrap.querySelectorAll<HTMLButtonElement>('.lib-play')) {
     btn.addEventListener('click', () => void playFromLibrary(btn.dataset.id ?? ''));
   }
+  for (const btn of wrap.querySelectorAll<HTMLButtonElement>('.lib-redo')) {
+    btn.addEventListener('click', () => void playFromLibrary(btn.dataset.redo ?? '', true));
+  }
   for (const btn of wrap.querySelectorAll<HTMLButtonElement>('.lib-del')) {
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
@@ -435,7 +449,7 @@ async function renderLibrary(): Promise<void> {
   }
 }
 
-async function playFromLibrary(id: string): Promise<void> {
+async function playFromLibrary(id: string, separateAgain = false): Promise<void> {
   if (phase === 'loading' || !id) return;
   showLoading('Abrindo da sua biblioteca…');
   await sleep(30);
@@ -449,8 +463,22 @@ async function playFromLibrary(id: string): Promise<void> {
     showMenu('Não encontrei essa música na biblioteca — tente carregar o arquivo de novo.');
     return;
   }
-  // Já tem stems salvos: pula decodificação e Demucs; toca direto (ou cai nas bandas se não tiver)
-  await startTrack(item.samples, item.meta.name, item.meta.seed, { preloadedStems: item.stems });
+  // Já tem stems salvos: pula decodificação e Demucs; toca direto
+  if (item.stems && !separateAgain) {
+    await startTrack(item.samples, item.meta.name, item.meta.seed, { preloadedStems: item.stems });
+    return;
+  }
+  // Sem stems (importada em lote) ou a pedido (botão IA/↻): separa a partir do áudio salvo.
+  // Ele é mono, então o resultado fica um pouco abaixo de separar o arquivo original em estéreo.
+  const gpu = await detectWebGpu();
+  const canSeparate = gpu || separateAgain;
+  const mono = canSeparate ? resampleMono(item.samples, ANALYSIS_SAMPLE_RATE, STEM_SAMPLE_RATE) : null;
+  await startTrack(item.samples, item.meta.name, item.meta.seed, {
+    stereo: mono ? { left: mono, right: mono, sampleRate: STEM_SAMPLE_RATE } : null,
+    savedId: id,
+    allowCpu: separateAgain,
+    keepSaved: item.stems !== null,
+  });
 }
 
 async function removeFromLibrary(id: string): Promise<void> {
@@ -707,7 +735,7 @@ async function importFiles(files: File[], rejected: number): Promise<void> {
   libraryNote =
     parts.join(' · ') +
     (saved > 0
-      ? '. Clique em uma música para jogar (a separação por IA roda ao carregar um arquivo individual).'
+      ? '. Clique em uma música para jogar; use "IA" (ou ↻) para separar os instrumentos depois.'
       : '.');
   showMenu();
 }
@@ -754,7 +782,7 @@ async function loadFile(file: File): Promise<void> {
 }
 
 // ---------- separação por IA (Demucs 6 stems via WebGPU) ----------
-function showSeparationUi(): void {
+function showSeparationUi(cpu: boolean): void {
   setPhase('loading');
   overlay.classList.remove('hidden');
   overlay.innerHTML = `
@@ -764,6 +792,11 @@ function showSeparationUi(): void {
       <div class="sep-track"><div class="sep-fill" id="sep-fill"></div></div>
       <div class="loading-text" id="sep-detail">Preparando o modelo Demucs…</div>
       <p class="tagline sep-note">O Demucs separa a música em <b>6 stems</b> (bateria, baixo, outros, voz, guitarra e piano): é isso que faz cada classe reagir só ao próprio instrumento e o modo teste tocar só o stem escolhido. O modelo (~116 MB, Demucs MIT) baixa uma vez e fica em cache — o áudio não sai do seu computador.</p>
+      ${
+        cpu
+          ? '<p class="tagline sep-note"><b>Rodando na CPU (WASM):</b> é bem mais lento que na WebGPU — deixe rodar ou pule para a análise por frequência.</p>'
+          : ''
+      }
       <div class="btn-row"><button class="btn ghost" id="sep-skip">Pular e jogar com análise por frequência</button></div>
     </div>`;
 }
@@ -779,9 +812,12 @@ function updateSepProgress(p: SeparationProgress): void {
 }
 
 /** Roda a separação com tela de progresso + botão de pular. Devolve null se pulada/falhou. */
-function runSeparationWithUi(stereo: DecodedStereo): Promise<SeparationResult | null> {
-  showSeparationUi();
-  const job = separateStems(stereo.left, stereo.right, updateSepProgress);
+function runSeparationWithUi(
+  stereo: DecodedStereo,
+  plan: readonly DemucsBackend[],
+): Promise<SeparationResult | null> {
+  showSeparationUi(plan.includes('wasm'));
+  const job = separateStems(stereo.left, stereo.right, updateSepProgress, { plan });
   return new Promise<SeparationResult | null>((resolve) => {
     let finished = false;
     const finish = (v: SeparationResult | null) => {
@@ -810,6 +846,16 @@ interface StartOpts {
   preloadedStems?: StemMap | null;
   /** ID da biblioteca para gravar (ou atualizar) a música e os stems ao final. */
   savedId?: string | null;
+  /** Separa mesmo sem WebGPU, na CPU (lento): só quando o jogador pede. */
+  allowCpu?: boolean;
+  /** Já há stems bons salvos: se a nova separação falhar, não os apaga. */
+  keepSaved?: boolean;
+}
+
+/** Refaz a leitura das batidas a partir dos instrumentos separados (fora da thread da página). */
+async function readStems(base: Timeline, samples: Float32Array, stems: StemMap, stemRate: number): Promise<Timeline> {
+  showLoading('Lendo a batida de cada instrumento…');
+  return analyze({ kind: 'stems', base, samples, stems, rate: ANALYSIS_SAMPLE_RATE, stemRate });
 }
 
 async function startTrack(
@@ -826,7 +872,7 @@ async function startTrack(
   await sleep(40);
   let baseTl: Timeline;
   try {
-    baseTl = analyzeAudio(samples, ANALYSIS_SAMPLE_RATE);
+    baseTl = await analyze({ kind: 'mix', samples, rate: ANALYSIS_SAMPLE_RATE });
   } catch {
     showMenu('Não consegui analisar este áudio.');
     return;
@@ -840,32 +886,42 @@ async function startTrack(
   const stereo = opts.stereo ?? null;
   if (opts.preloadedStems) {
     stemMap = opts.preloadedStems;
-    finalTl = timelineFromStems(baseTl, samples, stemMap, ANALYSIS_SAMPLE_RATE, STEM_SAMPLE_RATE);
+    finalTl = await readStems(baseTl, samples, stemMap, STEM_SAMPLE_RATE);
     analysisSource = 'ai';
-  } else if (stereo && supportsWebGpu()) {
-    const res = await runSeparationWithUi(stereo);
-    if (res) {
-      // uma classe por stem: drums→Drummer, bass→Basser, guitar→Guiter, other→Synth, vocals→Vocal, piano→Piano
-      stemMap = {
-        drums: res.stems.drums,
-        bass: res.stems.bass,
-        other: res.stems.other,
-        vocals: res.stems.vocals,
-        guitar: res.stems.guitar,
-        piano: res.stems.piano,
-      };
-      finalTl = timelineFromStems(baseTl, samples, stemMap, ANALYSIS_SAMPLE_RATE, res.sampleRate);
-      analysisSource = 'ai';
-      console.info(`Demucs: 6 stems em ${(res.elapsedMs / 1000).toFixed(1)}s (${res.sampleRate} Hz)`);
-    }
   } else if (stereo) {
-    aiFallbackNote = 'WebGPU indisponível neste navegador — usando análise por frequência';
+    // WebGPU de verdade (requestAdapter), não só a presença de navigator.gpu.
+    // Sem fallback automático para CPU: WASM só quando o jogador pediu (`allowCpu`).
+    const gpu = await detectWebGpu();
+    if (gpu || opts.allowCpu) {
+      const plan: DemucsBackend[] = gpu ? ['webgpu'] : ['wasm'];
+      const res = await runSeparationWithUi(stereo, plan);
+      if (res) {
+        // uma classe por stem: drums→Drummer, bass→Basser, guitar→Guiter, other→Synth, vocals→Vocal, piano→Piano
+        stemMap = {
+          drums: res.stems.drums,
+          bass: res.stems.bass,
+          other: res.stems.other,
+          vocals: res.stems.vocals,
+          guitar: res.stems.guitar,
+          piano: res.stems.piano,
+        };
+        finalTl = await readStems(baseTl, samples, stemMap, res.sampleRate);
+        analysisSource = 'ai';
+        console.info(
+          `Demucs (${res.backend}): 6 stems em ${(res.elapsedMs / 1000).toFixed(1)}s, resíduo ${res.residualDb} dB (${res.sampleRate} Hz)`,
+        );
+        if (res.warnings.length > 0) console.warn('Demucs avisos:', res.warnings.join('; '));
+      }
+    } else {
+      aiFallbackNote = 'WebGPU indisponível neste navegador — usando análise por frequência';
+    }
   } else if (!opts.preloadedStems && opts.savedId) {
-    aiFallbackNote = 'Música salva sem stems de IA — análise por frequência (reenvie o arquivo para separar)';
+    aiFallbackNote = 'Música salva sem stems de IA — análise por frequência (use o botão "IA" na biblioteca para separar)';
   }
 
   // Arquivo novo: grava a música + stems na biblioteca para não separar de novo depois.
-  if (opts.savedId && !opts.preloadedStems && librarySupported()) {
+  // A biblioteca preserva stems já salvos quando `stems` vem null (não destrutivo).
+  if (opts.savedId && !opts.preloadedStems && librarySupported() && (stemMap || !opts.keepSaved)) {
     try {
       showLoading('Salvando na sua biblioteca…');
       await sleep(20);
